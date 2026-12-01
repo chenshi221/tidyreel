@@ -385,6 +385,7 @@ private func isAd(_ c: String) -> Bool {
 }
 
 private func extractBasename(_ fileName: String) -> String {
+    guard fileName.utf8.contains(47) || fileName.utf8.contains(92) else { return fileName }
     let s = fileName.replacingOccurrences(of: "\\", with: "/")
     if let m = ParserRegexes.scheme.firstMatch(s) {
         let prefix = utf16Sub(s, 0, m.start)

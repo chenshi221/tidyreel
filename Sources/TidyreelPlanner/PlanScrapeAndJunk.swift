@@ -325,8 +325,9 @@ extension PlanBuilder {
             }
         }
 
+        let seasonInfo = Dictionary(s.seasons.lazy.map { ($0.number, $0) }, uniquingKeysWith: { first, _ in first })
         for n in seasonOrder {
-            guard let poster = s.seasons.first(where: { $0.number == n })?.posterPath,
+            guard let poster = seasonInfo[n]?.posterPath,
                   !poster.isEmpty else {
                 continue
             }

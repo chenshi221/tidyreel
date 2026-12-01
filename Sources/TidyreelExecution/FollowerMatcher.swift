@@ -433,8 +433,7 @@ private func extractYear(_ file: ScanFile) -> Int? {
 
 internal func followConflicts(_ sub: ScanFile, _ video: ScanFile) -> Bool {
     if episodesConflictKeys(episodeKey(sub), episodeKey(video)) { return true }
-    if let ys = extractYear(sub), let yv = extractYear(video), abs(ys - yv) > 1 { return true }
-    return false
+    return followerYearsConflict(extractYear(sub), extractYear(video))
 }
 
 private func meaningfulTokens(_ rawStem: String) -> Set<String> {
@@ -536,7 +535,7 @@ internal struct VideoMatchIndex: Sendable {
 
     private let byStemLower: [String: [IndexedVideo]]
     private let byEpisode: [Int: [IndexedVideo]]
-    private let byDir: [String: [IndexedVideo]]
+    private let byDir: [String: FollowerTokenIndex<IndexedVideo>]
 
     init(_ videos: [ScanFile]) {
         var stems: [String: [IndexedVideo]] = [:]
@@ -554,7 +553,7 @@ internal struct VideoMatchIndex: Sendable {
         }
         self.byStemLower = stems
         self.byEpisode = eps
-        self.byDir = dirs
+        self.byDir = dirs.mapValues(FollowerTokenIndex.init)
     }
 
     func match(_ f: ScanFile) -> FollowMatch? {
@@ -602,33 +601,34 @@ internal struct VideoMatchIndex: Sendable {
         }
 
         // Step 3: safe fuzzy fallback for subtitles in the same folder
-        guard f.role == .subtitle, let sameDirVideos = byDir[fdir], !sameDirVideos.isEmpty else {
+        guard f.role == .subtitle, let folder = byDir[fdir] else {
             return nil
         }
         let subEpKey = episodeKey(f)
         let subYear = extractYear(f)
 
-        if sameDirVideos.count == 1 {
-            let v = sameDirVideos[0]
+        if folder.videos.count == 1 {
+            let v = folder.videos[0]
             if episodesConflictKeys(subEpKey, v.epKey) { return nil }
-            if let sy = subYear, let vy = v.year, abs(sy - vy) > 1 { return nil }
+            if followerYearsConflict(subYear, v.year) { return nil }
             return FollowMatch(video: v.file, remainder: extractSubRemainder(fb, v.stemName))
         }
 
         let fTokens = meaningfulTokens(fb)
-        if fTokens.isEmpty { return nil }
+        let words = fTokens.filter { !matchesFull(digitsOnlyRegex, $0) }
+        guard !words.isEmpty else { return nil }
         var topVideo: IndexedVideo?
         var topScore = 0.0
         var topShared = 0
         var secondScore = 0.0
 
-        for v in sameDirVideos {
+        for offset in folder.candidates(sharing: words, indexedBy: \.tokens) {
+            let v = folder.videos[offset]
             if episodesConflictKeys(subEpKey, v.epKey) { continue }
-            if v.tokens.isEmpty { continue }
-            let shared = fTokens.intersection(v.tokens)
-            if shared.isEmpty { continue }
-            if !shared.contains(where: { !matchesFull(digitsOnlyRegex, $0) }) { continue }
-            let unionLen = fTokens.count + v.tokens.count - shared.count
+            if followerYearsConflict(subYear, v.year) { continue }
+            let vTokens = v.tokens
+            let shared = fTokens.intersection(vTokens)
+            let unionLen = fTokens.count + vTokens.count - shared.count
             let score = unionLen == 0 ? 0.0 : Double(shared.count) / Double(unionLen)
             let qualified = (shared.count >= 2 && score >= 0.35) ||
                 (shared.count == 1 && (shared.first?.count ?? 0) >= 4 && score >= 0.5)

@@ -2,6 +2,48 @@ import Foundation
 import TidyreelModels
 
 extension DefaultExecutor {
+    /// Indices in the same rejection rounds and input order as repeated full-array pruning.
+    /// An occupied name remains usable until its last prospective vacater is rejected.
+    static func blockedRelocations(
+        _ ops: [RenameOp], vacating: Set<String>,
+        dependency: (RenameOp) -> (needs: String?, frees: String?)
+    ) -> [Int] {
+        let links = ops.map(dependency)
+        var providers: [String: Int] = [:]
+        for link in links {
+            if let name = link.frees { providers[name, default: 0] += 1 }
+        }
+        var waiters: [String: [Int]] = [:]
+        var round = [Int](repeating: -1, count: links.count)
+        var queue: [Int] = []
+        for (i, link) in links.enumerated() {
+            guard let name = link.needs, !vacating.contains(name) else { continue }
+            if providers[name] == nil {
+                round[i] = 0
+                queue.append(i)
+            } else {
+                waiters[name, default: []].append(i)
+            }
+        }
+        var head = 0
+        while head < queue.count {
+            let i = queue[head]
+            head += 1
+            guard let name = links[i].frees else { continue }
+            providers[name, default: 0] -= 1
+            if providers[name] == 0 {
+                for j in waiters[name] ?? [] {
+                    round[j] = round[i] + 1
+                    queue.append(j)
+                }
+            }
+        }
+        guard let last = queue.last else { return [] }
+        var rounds = [[Int]](repeating: [], count: round[last] + 1)
+        for (i, r) in round.enumerated() where r >= 0 { rounds[r].append(i) }
+        return rounds.flatMap { $0 }
+    }
+
     // MARK: - Batched Helpers
 
     internal func batched(
@@ -78,19 +120,13 @@ extension DefaultExecutor {
                 }
             }
 
-            while !viaTmp.isEmpty {
-                var vacating = Set(batch.map { baseOf($0.src) })
-                vacating.formUnion(viaTmp.map { baseOf($0.src) })
-                var keep: [RenameOp] = []
-                for o in viaTmp {
-                    if vacating.contains(baseOf(o.dst)) {
-                        keep.append(o)
-                    } else {
-                        rest.append(o)
-                    }
+            if !viaTmp.isEmpty {
+                let blocked = Self.blockedRelocations(viaTmp, vacating: Set(batch.map { baseOf($0.src) })) {
+                    (baseOf($0.dst), baseOf($0.src))
                 }
-                if keep.count == viaTmp.count { break }
-                viaTmp = keep
+                rest.append(contentsOf: blocked.map { viaTmp[$0] })
+                let rejected = Set(blocked)
+                viaTmp = viaTmp.enumerated().compactMap { rejected.contains($0.offset) ? nil : $0.element }
             }
 
             var retry: [RenameOp] = []

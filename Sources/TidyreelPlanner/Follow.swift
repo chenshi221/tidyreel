@@ -117,7 +117,7 @@ private let dashUnderscoreSet = CharacterSet(charactersIn: "-_")
 public final class VideoMatchIndex: Sendable {
     private let byStemLower: [String: [IndexedVideo]]
     private let byEpisode: [Int: [IndexedVideo]]
-    private let byDir: [String: [IndexedVideo]]
+    private let byDir: [String: FollowerTokenIndex<IndexedVideo>]
 
     public init<S: Sequence>(_ videos: S) where S.Element == ScanFile {
         var stemMap: [String: [IndexedVideo]] = [:]
@@ -135,7 +135,7 @@ public final class VideoMatchIndex: Sendable {
         }
         self.byStemLower = stemMap
         self.byEpisode = epMap
-        self.byDir = dirMap
+        self.byDir = dirMap.mapValues(FollowerTokenIndex.init)
     }
 
     /// Finds the video `f` belongs to:
@@ -190,11 +190,11 @@ public final class VideoMatchIndex: Sendable {
 
         // Step 3: safe fuzzy fallback for third-party subtitles in the same folder.
         guard f.role == .subtitle else { return nil }
-        guard let sameDirVideos = byDir[fdir], !sameDirVideos.isEmpty else { return nil }
+        guard let folder = byDir[fdir] else { return nil }
 
-        if sameDirVideos.count == 1 {
-            let v = sameDirVideos[0]
-            if episodesConflictKeys(episodeKey(f), v.epKey) || yearsConflict(extractYear(f), v.year) {
+        if folder.videos.count == 1 {
+            let v = folder.videos[0]
+            if episodesConflictKeys(episodeKey(f), v.epKey) || followerYearsConflict(extractYear(f), v.year) {
                 return nil
             }
             return FollowMatch(v.file, extractSubRemainder(fb, v.stemName))
@@ -202,22 +202,21 @@ public final class VideoMatchIndex: Sendable {
 
         // Multiple videos in the same folder: require unambiguous meaningful token overlap.
         let fTokens = meaningfulTokens(fb)
-        if fTokens.isEmpty { return nil }
+        let words = fTokens.filter { !matchesRegex(FollowRegex.digitsOnly, $0) }
+        guard !words.isEmpty else { return nil }
 
         var topVideo: IndexedVideo?
         var topScore = 0.0
         var topShared = 0
         var secondScore = 0.0
         let fEpKey = episodeKey(f)
+        let year = extractYear(f)
 
-        for v in sameDirVideos {
-            if episodesConflictKeys(fEpKey, v.epKey) { continue }
+        for offset in folder.candidates(sharing: words, indexedBy: \.tokens) {
+            let v = folder.videos[offset]
+            if episodesConflictKeys(fEpKey, v.epKey) || followerYearsConflict(year, v.year) { continue }
             let vTokens = v.tokens
-            if vTokens.isEmpty { continue }
             let shared = fTokens.intersection(vTokens)
-            if shared.isEmpty { continue }
-            // Never match solely on a shared year/number.
-            if !shared.contains(where: { !matchesRegex(FollowRegex.digitsOnly, $0) }) { continue }
             let unionLen = fTokens.count + vTokens.count - shared.count
             let score = unionLen == 0 ? 0.0 : Double(shared.count) / Double(unionLen)
             let qualified = (shared.count >= 2 && score >= 0.35)
@@ -286,7 +285,7 @@ public func matchVideo(_ f: ScanFile, _ videos: [ScanFile]) -> FollowMatch? {
 /// Returns true when `sub` carries an episode/season or year that conflicts with `video`.
 public func followConflicts(_ sub: ScanFile, _ video: ScanFile) -> Bool {
     episodesConflictKeys(episodeKey(sub), episodeKey(video))
-        || yearsConflict(extractYear(sub), extractYear(video))
+        || followerYearsConflict(extractYear(sub), extractYear(video))
 }
 
 /// First known language among the dot / underscore / hyphen separated tokens of `remainder`.
@@ -612,11 +611,6 @@ private func extractYear(_ file: ScanFile) -> Int? {
         }
     }
     return year
-}
-
-private func yearsConflict(_ ys: Int?, _ yv: Int?) -> Bool {
-    guard let ys, let yv else { return false }
-    return abs(ys - yv) > 1
 }
 
 private func extractSidecarRemainder(_ sidecarStem: String, _ videoStem: String) -> String {

@@ -351,6 +351,7 @@ private struct TemplateRenderer {
     let chars: [Character]
     let vars: [String: String]
     var i: Int = 0
+    var exhaustedClosingBraces = false
 
     mutating func sequence(inOptional: Bool) -> (chunks: [(text: String, isValue: Bool)], missing: Bool) {
         var out: [(text: String, isValue: Bool)] = []
@@ -400,12 +401,14 @@ private struct TemplateRenderer {
         return (out, missing)
     }
 
-    private func findClosingBrace(from start: Int) -> Int? {
+    private mutating func findClosingBrace(from start: Int) -> Int? {
+        guard !exhaustedClosingBraces else { return nil }
         var idx = start
         while idx < chars.count {
             if chars[idx] == "}" { return idx }
             idx += 1
         }
+        exhaustedClosingBraces = true
         return nil
     }
 

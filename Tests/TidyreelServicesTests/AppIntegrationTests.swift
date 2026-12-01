@@ -421,10 +421,12 @@ struct AppIntegrationTests {
 }
 
 private actor HealthWindowBackend: StorageBackend {
+    private(set) var listCount = 0
     private var fifthStarted = false
     private(set) var refilledBeforeSlowRequestEnded = false
 
     func list(_ dir: String, refresh: Bool) async throws -> [RemoteEntry] {
+        listCount += 1
         if dir == "/" {
             return (1...5).map { RemoteEntry(path: "/d\($0)", name: "d\($0)", isDir: true, size: 0) }
         }
@@ -457,4 +459,51 @@ func healthScanRefillsWindow() async throws {
     let scanner = HealthScannerActor(backend: backend, connectionId: "window", folderStatsStore: nil, probeMedia: false)
     _ = try await scanner.scan(rootDir: "/")
     #expect(await backend.refilledBeforeSlowRequestEnded)
+}
+
+@Test func previewCountsOverlappingSelectionsOnce() async {
+    let backend = MemoryStorageBackend(initialSizes: ["/library/clip.mkv": 17])
+    let preview = await ScanPreviewService.preview(
+        backend: backend, paths: ["/library", "/library/clip.mkv", "/library/clip.mkv"],
+        fileSizes: ["/library/clip.mkv": 17]
+    )
+    #expect(preview.videos == 1)
+    #expect(preview.bytes == 17)
+}
+
+@Test func cancelledPreviewSkipsDirectFiles() async {
+    let preview = await ScanPreviewService.preview(
+        backend: MemoryStorageBackend(), paths: ["/movie.mkv"], isCancelled: { true }
+    )
+    #expect(preview.videos == 0)
+}
+
+@Test func previewReservesDirectoryBudgetBeforeListing() async {
+    let backend = HealthWindowBackend()
+    let preview = await ScanPreviewService.preview(
+        backend: backend, paths: (0..<10).map { "/root\($0)" }, maxDirs: 2
+    )
+    #expect(await backend.listCount == 2)
+    #expect(preview.truncated)
+}
+
+@Test func healthCancellationBeforeDuplicateProbes() async {
+    actor CountingProbe: MediaProbe {
+        private(set) var calls = 0
+        func probe(backend: any StorageBackend, path: String, fileSize: Int64?) async -> MediaProbeInfo? {
+            calls += 1
+            return nil
+        }
+    }
+    let probe = CountingProbe()
+    let backend = MemoryStorageBackend(initialSizes: [
+        "/series/Show.S01E01.720p.mkv": 10, "/series/Show.S01E01.1080p.mkv": 20,
+    ])
+    let scanner = HealthScannerActor(backend: backend, connectionId: "c", mediaProbe: probe)
+    await #expect(throws: HealthScanCancelledError.self) {
+        _ = try await scanner.scan(rootDir: "/series") { progress in
+            if progress.phase == .probingDuplicates { await scanner.cancel() }
+        }
+    }
+    #expect(await probe.calls == 0)
 }

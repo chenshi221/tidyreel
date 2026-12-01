@@ -660,6 +660,10 @@ struct SQLiteHistoryStoreTests {
         let ops = [makeOp("a", src: "/a", dst: "/b"), makeOp("b", src: "/b", dst: "/a")]
         let batch = try await store.beginBatch(task: "t", connection: "c", ops: ops)
         #expect(try await store.records(batch: batch).allSatisfy { $0.cyclePhase == .planned })
+        await #expect(throws: (any Error).self) {
+            try await store.setCyclePhase(.parking, batch: batch, ops: [ops[0].id, "absent"])
+        }
+        #expect(try await store.records(batch: batch).allSatisfy { $0.cyclePhase == .planned })
         try await store.setCyclePhase(.landing, batch: batch, ops: ops.map(\.id))
         try await store.mark(batch: batch, op: ops[0].id, status: .failed)
         try await store.resetFailedToPending(batch: batch)
@@ -723,6 +727,39 @@ struct SQLiteHistoryStoreTests {
         #expect(remaining.map(\.id) == [b2])
         #expect(try await history.records(batch: b1).isEmpty)
 
+        await db.close()
+    }
+
+    @Test func nestedFolderMovesReverseInJournalOrder() async throws {
+        let db = try SQLiteDatabase.inMemory()
+        let history = SQLiteHistoryStore(db: db)
+        let ops = [
+            makeOp("f", src: "/incoming/a", dst: "/old/raw/file.mkv"),
+            makeOp("inner", src: "/old/raw", dst: "/old/Season", phase: .folders),
+            makeOp("outer", src: "/old", dst: "/new", phase: .folders),
+        ]
+        let batch = try await history.beginBatch(task: "t", connection: "c", ops: ops)
+        try await history.markBatch(batch: batch, updates: ops.map { ($0.id, .done, nil) })
+        let paths = ["/new/Season/file.mkv", "/newish/Season/file.mkv", "/new/Seasonal/file.mkv"]
+        #expect(try await history.areOrganized(connection: "c", paths: paths) == [paths[0]])
+        await db.close()
+    }
+
+    @Test func organizedLookupScale() async throws {
+        let db = try SQLiteDatabase.inMemory()
+        let store = SQLiteHistoryStore(db: db)
+        var ops: [RenameOp] = []
+        let paths = (0..<1000).map { "/library/series\($0)/movie.mkv" }
+        for i in paths.indices {
+            ops.append(makeOp("file\(i)", src: "/input/\(i)", dst: "/raw/\(i)/movie.mkv"))
+            ops.append(makeOp("folder\(i)", src: "/raw/\(i)", dst: "/library/series\(i)", phase: .folders))
+        }
+        let batch = try await store.beginBatch(task: "t", connection: "c", ops: ops)
+        try await store.markBatch(batch: batch, updates: ops.map { ($0.id, .done, nil) })
+        let start = ContinuousClock.now
+        let matches = try await store.areOrganized(connection: "c", paths: paths)
+        print("1000 organized paths and folder moves: \(start.duration(to: .now))")
+        #expect(matches == Set(paths))
         await db.close()
     }
 
@@ -1256,6 +1293,9 @@ struct SQLiteFolderStatsStoreTests {
         ]
         try await stats.saveBatch(connection: conn, records: records)
 
+        let complete = try await stats.completeAncestors(connection: conn, root: "/media/sub/deep/leaf")
+        #expect(Set(complete.keys) == ["/", "/media", "/media/sub", "/media/sub/deep"])
+
         // Insert a row with mixed numeric epoch-ms and ISO-8601 date strings to verify single-pass decode
         let mixedJson = #"[{"p":"/media/a.mkv","n":"a.mkv","d":false,"s":100,"m":1700000000000},{"p":"/media/b.mkv","n":"b.mkv","d":false,"s":200,"m":"2023-11-14T22:13:20.000Z"}]"#
         try await db.execute(
@@ -1678,6 +1718,21 @@ struct FileStoresTests {
         #expect(FileManager.default.fileExists(atPath: secretsURL.path))
         #expect(try posixMode(at: brokenPath) == mode_t(0o600))
         #expect(try posixMode(at: secretsURL.path) == mode_t(0o600))
+    }
+
+    @Test func failedPrefsFlushCanRetryWithoutAnotherMutation() throws {
+        let dir = try makeTempDir("prefs-retry")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let parent = dir.appendingPathComponent("prefs")
+        let url = parent.appendingPathComponent("data.json")
+        try Data([1]).write(to: parent)
+        let store = JsonPrefsStore(fileURL: url, flushDebounceMs: 60_000)
+        store.write("saved", "yes")
+        store.flushSync()
+        #expect(try Data(contentsOf: parent) == Data([1]))
+        try FileManager.default.removeItem(at: parent)
+        store.flushSync()
+        #expect(JsonPrefsStore(fileURL: url).readString("saved") == "yes")
     }
 
     @Test("Debounced JsonPrefsStore and FileSecretStore coalesce writes and flush cleanly via flushSync and timer")

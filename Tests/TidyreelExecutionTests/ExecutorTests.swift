@@ -1265,3 +1265,30 @@ struct ExecutorTests {
         #expect(statusCounts(try await alistHistory.records(batch: firstBatch(alistHistory))) == [.done: 9])
     }
 }
+
+@Test func blockedRelocationChainScale() {
+    let count = 1000
+    let ops = (0..<count).map { reloc("/d/\($0)", "/d/\($0 + 1)") }
+    var pending = ops
+    var reference: [OpId] = []
+    let before = ContinuousClock().measure {
+        while !pending.isEmpty {
+            let sources = Set(pending.map(\.src))
+            reference += pending.filter { !sources.contains($0.dst) }.map(\.id)
+            pending.removeAll { !sources.contains($0.dst) }
+        }
+    }
+    var blocked: [Int] = []
+    let after = ContinuousClock().measure {
+        blocked = DefaultExecutor.blockedRelocations(ops, vacating: []) { ($0.dst, $0.src) }
+    }
+    #expect(blocked.map { ops[$0].id } == reference)
+    print("1000 blocked relocations: reference \(before), indexed \(after)")
+}
+
+@Test func relocationDependenciesPreserveCyclesAndAlternativeVacaters() {
+    let ops = [reloc("a", "b"), reloc("b", "a"), reloc("c", "blocked"),
+               reloc("c", "free"), reloc("d", "c"), reloc("e", "blocked")]
+    let blocked = DefaultExecutor.blockedRelocations(ops, vacating: ["free"]) { ($0.dst, $0.src) }
+    #expect(blocked == [2, 5])
+}

@@ -31,12 +31,12 @@ public func parseChineseInt(_ text: String) -> Int? {
         return asInt
     }
 
-    let chars = Array(text)
-    if !chars.contains(where: { cnUnitMap[$0] != nil }) {
+    if !text.contains(where: { cnUnitMap[$0] != nil }) {
         // Positional digits: 二〇 -> 20
         var n = 0
-        for c in chars {
+        for c in text {
             guard let d = cnDigitMap[c] else { return nil }
+            guard n <= (Int.max - d) / 10 else { return nil }
             n = n * 10 + d
         }
         return n
@@ -45,7 +45,7 @@ public func parseChineseInt(_ text: String) -> Int? {
     var total = 0
     var cur: Int? = nil // nil = no pending digit; 0 = explicit 零; 1..9 = pending digit
     var lastUnit = 10000
-    for c in chars {
+    for c in text {
         if let d = cnDigitMap[c] {
             if let existing = cur {
                 // Only an explicit 零 followed by a non-zero digit is valid ("一百零五").

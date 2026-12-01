@@ -33,16 +33,6 @@ public func applyStrategy(
     }
     let last = seasonEpisodeCounts.count
 
-    func split(_ r: EpisodeRef) -> EpisodeRef {
-        let n = r.episode
-        var s = 1
-        while s < last && n > cum[s] {
-            s += 1
-        }
-        let ep = (strategy == .splitSequential) ? (n - cum[s - 1]) : n
-        return EpisodeRef(s, ep)
-    }
-
     if strategy == .mergeIntoOne {
         var extraMax: [Int: Int] = [:]
         for r in shifted where r.season > last {
@@ -72,7 +62,26 @@ public func applyStrategy(
         }
     }
 
-    return shifted.map(split)
+    // Only record new high-water marks. A zero or malformed negative count
+    // cannot be the first boundary that reaches an absolute episode.
+    var boundaries: [(end: Int, season: Int)] = []
+    for season in 1..<last {
+        let end = cum[season]
+        if boundaries.last.map({ $0.end < end }) ?? true {
+            boundaries.append((end, season))
+        }
+    }
+    return shifted.map { ref in
+        var lo = 0
+        var hi = boundaries.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if boundaries[mid].end < ref.episode { lo = mid + 1 } else { hi = mid }
+        }
+        let season = lo < boundaries.count ? boundaries[lo].season : last
+        let episode = strategy == .splitSequential ? ref.episode - cum[season - 1] : ref.episode
+        return EpisodeRef(season, episode)
+    }
 }
 
 /// Labeled convenience overload of `applyStrategy`.

@@ -216,3 +216,24 @@ struct FollowTests {
         #expect(index.match(sub("/tv/Subs/Other.S01E01.chs.srt", season: 1, episode: 1))?.video.path == ep1.path)
     }
 }
+
+extension FollowTests {
+    @Test func fuzzyFolderScale() {
+        let videos = (0..<1000).map { movie("/flat/title\($0).mkv") }
+        let subtitles = (0..<1000).map { sub("/flat/eng.title\($0).srt") }
+        let index = VideoMatchIndex(videos)
+        var correct = 0
+        let elapsed = ContinuousClock().measure {
+            for (offset, subtitle) in subtitles.enumerated() {
+                if index.match(subtitle)?.video.path == videos[offset].path { correct += 1 }
+            }
+        }
+        print("1000 fuzzy followers: \(elapsed)")
+        #expect(correct == videos.count)
+    }
+
+    @Test func fuzzyFolderRejectsConflictingMovieYear() {
+        let index = VideoMatchIndex([movie("/flat/solaris.mkv", year: 1972), movie("/flat/unrelated.mkv")])
+        #expect(index.match(sub("/flat/eng.solaris.srt", year: 2002)) == nil)
+    }
+}

@@ -37,6 +37,9 @@ public enum ScanPreviewService {
                 return true
             }
 
+            var selectedFiles: Set<String> = []
+            var unknownSizes: Set<String> = []
+
             func recordTopDir(_ path: String) {
                 summary.topDirCount += 1
                 if summary.topDirs.count == 100 {
@@ -45,6 +48,24 @@ public enum ScanPreviewService {
                 }
                 let index = summary.topDirs.firstIndex { path < $0 } ?? summary.topDirs.endIndex
                 summary.topDirs.insert(path, at: index)
+            }
+
+            func prepare(paths: [String], sizes: [String: Int64], maxDirs: Int, stop: (@Sendable () -> Bool)?) -> [String] {
+                var roots: [String] = []
+                for path in paths {
+                    if Task.isCancelled || stop?() == true { break }
+                    let name = baseOf(path)
+                    let ext = extOf(name).lowercased()
+                    if sizes[path] != nil || videoExtensions.contains(ext) || subtitleExtensions.contains(ext) {
+                        if selectedFiles.insert(path).inserted {
+                            countFile(name: name, size: sizes[path] ?? 0)
+                            if sizes[path] == nil { unknownSizes.insert(path) }
+                        }
+                    } else if schedule(path, depth: 0, limit: maxDirs) {
+                        roots.append(path)
+                    }
+                }
+                return roots
             }
 
             func countFile(name: String, size: Int64) {
@@ -71,6 +92,8 @@ public enum ScanPreviewService {
                         } else {
                             summary.truncated = true
                         }
+                    } else if selectedFiles.contains(e.path) {
+                        if unknownSizes.remove(e.path) != nil { summary.bytes += e.size }
                     } else {
                         countFile(name: e.name, size: e.size)
                     }
@@ -84,19 +107,7 @@ public enum ScanPreviewService {
         }
 
         let collector = Collector()
-        var initialDirs: [String] = []
-        for p in paths {
-            let name = baseOf(p)
-            let ext = extOf(name).lowercased()
-            if let sz = fileSizes[p] {
-                await collector.countFile(name: name, size: sz)
-            } else if videoExtensions.contains(ext) || subtitleExtensions.contains(ext) {
-                await collector.countFile(name: name, size: 0)
-            } else if await collector.schedule(p, depth: 0, limit: maxDirs) {
-                initialDirs.append(p)
-            }
-        }
-
+        let initialDirs = await collector.prepare(paths: paths, sizes: fileSizes, maxDirs: maxDirs, stop: isCancelled)
         if !initialDirs.isEmpty {
             try? await walkDirs(roots: initialDirs, parallel: 4, stop: isCancelled) { dir in
                 guard let entries = try? await backend.list(dir, refresh: false) else { return [] }

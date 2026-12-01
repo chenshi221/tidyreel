@@ -67,18 +67,18 @@ public final class SQLiteFolderStatsStore: FolderStatsCacheStore, Sendable {
         let ancestors = Self.ancestorDirs(of: normalizeDir(root))
         guard !ancestors.isEmpty else { return [:] }
         return try await db.withConnection { conn in
-            let stmt = try conn.prepareCached("""
-                SELECT scanned_at FROM folder_stats_cache
-                WHERE connection_id = ? AND dir_path = ? AND complete = 1
-                """)
             var result: [String: Date] = [:]
-            for path in ancestors {
-                stmt.reset()
+            for start in stride(from: 0, to: ancestors.count, by: 400) {
+                let chunk = ancestors[start..<min(start + 400, ancestors.count)]
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let stmt = try conn.prepareCached("""
+                    SELECT dir_path, scanned_at FROM folder_stats_cache
+                    WHERE connection_id = ? AND complete = 1 AND dir_path IN (\(placeholders))
+                    """)
                 try stmt.bindText(1, connection.value)
-                try stmt.bindText(2, path)
-                if try stmt.step() { result[path] = stmt.columnDateSeconds(0) }
+                for (offset, path) in chunk.enumerated() { try stmt.bindText(Int32(offset + 2), path) }
+                while try stmt.step() { result[stmt.columnText(0)] = stmt.columnDateSeconds(1) }
             }
-            stmt.reset()
             return result
         }
     }

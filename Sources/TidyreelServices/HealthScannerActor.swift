@@ -265,44 +265,42 @@ public actor HealthScannerActor {
         var junkFiles: [(RemoteEntry, String)] = []
         var videos: [ScannedVideo] = []
 
+        var contexts: [String: (chain: [String], names: [String])] = [:]
+        var fileIndex = 0
         for e in visitedOrder.lazy.compactMap({ listings[$0] }).joined() where !e.isDir {
+            if fileIndex.isMultiple(of: 64) {
+                await Task.yield()
+                if cancelledFlag || Task.isCancelled { throw HealthScanCancelledError() }
+            }
+            fileIndex += 1
             let dir = normalizeDir(dirOf(e.path))
             switch parser.classify(e.name) {
             case .video:
-                let chain = Self.ancestorChain(dir: dir, root: normRoot)
-                let parsed = parser.parse(e.name, parentDirs: chain.map(baseOf))
-                videos.append(ScannedVideo(
-                    path: e.path,
-                    name: e.name,
-                    dir: dir,
-                    size: e.size,
-                    deleteIdentity: e.deleteIdentity,
-                    modifiedAt: e.modified,
-                    parsed: parsed,
-                    chain: chain,
-                    isDiscDir: false
-                ))
+                break
             case .junk:
                 if let reason = Self.healthJunkReason(e) {
                     junkFiles.append((e, reason))
-                } else if videoExtensions.contains(extOf(e.name).lowercased()) {
-                    let chain = Self.ancestorChain(dir: dir, root: normRoot)
-                    let parsed = parser.parse(e.name, parentDirs: chain.map(baseOf))
-                    videos.append(ScannedVideo(
-                        path: e.path,
-                        name: e.name,
-                        dir: dir,
-                        size: e.size,
-                        deleteIdentity: e.deleteIdentity,
-                        modifiedAt: e.modified,
-                        parsed: parsed,
-                        chain: chain,
-                        isDiscDir: false
-                    ))
+                    continue
                 }
+                guard videoExtensions.contains(extOf(e.name).lowercased()) else { continue }
             case .subtitle, .sidecar, .other:
-                break
+                continue
             }
+
+            let context: (chain: [String], names: [String])
+            if let cached = contexts[dir] {
+                context = cached
+            } else {
+                let chain = Self.ancestorChain(dir: dir, root: normRoot)
+                context = (chain, chain.map(baseOf))
+                contexts[dir] = context
+            }
+            videos.append(ScannedVideo(
+                path: e.path, name: e.name, dir: dir, size: e.size,
+                deleteIdentity: e.deleteIdentity, modifiedAt: e.modified,
+                parsed: parser.parse(e.name, parentDirs: context.names),
+                chain: context.chain, isDiscDir: false
+            ))
         }
 
         visitedOrder.removeAll()
@@ -335,6 +333,7 @@ public actor HealthScannerActor {
             filesFound: scannedFileCount,
             fraction: 0.62
         ))
+        if cancelledFlag || Task.isCancelled { throw HealthScanCancelledError() }
         let duplicates = await auditDuplicates(works: works)
         if cancelledFlag || Task.isCancelled { throw HealthScanCancelledError() }
 
@@ -368,6 +367,7 @@ public actor HealthScannerActor {
             junkFiles: junkFiles,
             likelyEmpty: likelyEmpty
         )
+        if cancelledFlag || Task.isCancelled { throw HealthScanCancelledError() }
 
         await onProgress?(HealthScanProgress(
             phase: .done,
@@ -504,7 +504,9 @@ public actor HealthScannerActor {
                 byTitle[k, default: []].append(v)
             }
             let nonEmptyKeys = byTitle.keys.filter { !$0.isEmpty }.sorted {
-                (byTitle[$0]?.count ?? 0) > (byTitle[$1]?.count ?? 0)
+                let lhs = byTitle[$0]?.count ?? 0
+                let rhs = byTitle[$1]?.count ?? 0
+                return lhs == rhs ? $0 < $1 : lhs > rhs
             }
             var shouldSplit = false
             if nonEmptyKeys.count >= 2 {
@@ -612,9 +614,9 @@ public actor HealthScannerActor {
                     }
                     let yr = v.parsed.year ?? w.anchorYear
                     let label = yr != nil ? "\(w.anchorTitle) (\(yr!))" : w.anchorTitle
-                    var b = buckets[key] ?? Bucket(id: "dup-\(stableHash(key))", title: label, kind: .movie, tmdbId: w.tmdbId)
-                    b.videos[v.path] = v
-                    buckets[key] = b
+                    buckets[key, default: Bucket(
+                        id: "dup-\(stableHash(key))", title: label, kind: .movie, tmdbId: w.tmdbId
+                    )].videos[v.path] = v
                 }
             } else {
                 for v in w.videos where v.parsed.kind != .extra {
@@ -638,16 +640,14 @@ public actor HealthScannerActor {
                     let code = sortedEps.count == 1
                         ? String(format: "S%02dE%02d", season, sortedEps[0])
                         : String(format: "S%02dE%02d-E%02d", season, sortedEps.first!, sortedEps.last!)
-                    var b = buckets[key] ?? Bucket(
+                    buckets[key, default: Bucket(
                         id: "dup-\(stableHash(key))",
                         title: "\(title) \(code)",
                         kind: .episode,
                         tmdbId: v.parsed.externalId.flatMap { $0.source == "tmdb" ? Int($0.id) : nil },
                         season: season,
                         episode: sortedEps[0]
-                    )
-                    b.videos[v.path] = v
-                    buckets[key] = b
+                    )].videos[v.path] = v
                 }
             }
         }
@@ -688,7 +688,11 @@ public actor HealthScannerActor {
                 }
                 for await (p, info) in group {
                     if let info { probeResults[p] = info }
-                    if idx < probeList.count && !Task.isCancelled {
+                    if cancelledFlag || Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    if idx < probeList.count {
                         let v = probeList[idx]
                         idx += 1
                         group.addTask {

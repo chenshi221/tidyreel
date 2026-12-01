@@ -514,8 +514,8 @@ public actor SizeScannerActor {
             memoNaming = naming
         }
         let rootInherited = inheritedOrganized(dir)
-        var visiting: Set<String> = []
-        let rootStats = computeDirStats(dir, inheritedOrg: rootInherited, naming: naming, visiting: &visiting)
+        var visiting: Set<String> = [dir]
+        var rootStats = FolderStats.zero
         let entries = listings[dir] ?? []
         var children: [MapChildNode] = []
         children.reserveCapacity(entries.count)
@@ -524,8 +524,10 @@ public actor SizeScannerActor {
             let st = e.isDir
                 ? computeDirStats(e.path, inheritedOrg: inh, naming: naming, visiting: &visiting)
                 : computeFileStats(e, inheritedOrg: inh, naming: naming)
+            rootStats = rootStats + st
             children.append(MapChildNode(entry: e, stats: st))
         }
+        memo.put(MemoKey(dir: dir, inheritedOrg: rootInherited), rootStats)
         children.sort { $0.stats.total > $1.stats.total }
 
         return SizeScanSnapshot(
