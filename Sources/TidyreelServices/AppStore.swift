@@ -1,8 +1,8 @@
 import Dispatch
 import Foundation
 import Observation
+import TidyreelDemoSupport
 import TidyreelExecution
-import TidyreelFakes
 import TidyreelMetadata
 import TidyreelModels
 import TidyreelParser

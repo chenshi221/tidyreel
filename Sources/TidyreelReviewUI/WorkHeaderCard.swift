@@ -66,44 +66,7 @@ struct WorkHeaderCard: View {
 
         ZStack {
             // Ambient backdrop (`w1280`, topTrailing) with dual Xuan-paper frosted gradients
-            GeometryReader { geo in
-                if let backdropPath, !backdropPath.isEmpty {
-                    ZStack {
-                        DownsampledArtworkView(
-                            tmdbPath: backdropPath,
-                            sizeBucket: "w1280",
-                            width: max(1, geo.size.width),
-                            height: max(1, geo.size.height),
-                            cornerRadius: 0,
-                            alignment: .topTrailing,
-                            showsBorder: false
-                        )
-                        LinearGradient(
-                            stops: [
-                                .init(color: palette.panel.opacity(0.97), location: 0.0),
-                                .init(color: palette.panel.opacity(0.86), location: 0.50),
-                                .init(color: palette.panel.opacity(0.18), location: 1.0),
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                        LinearGradient(
-                            colors: [
-                                palette.panel.opacity(0.90),
-                                palette.panel.opacity(0.0),
-                            ],
-                            startPoint: .bottom,
-                            endPoint: .center
-                        )
-                    }
-                } else {
-                    LinearGradient(
-                        colors: [palette.accentSoft, palette.panel],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                }
-            }
+            backdrop(path: backdropPath)
 
             HStack(alignment: .top, spacing: 20) {
                 DownsampledArtworkView(
@@ -116,35 +79,7 @@ struct WorkHeaderCard: View {
 
                 VStack(alignment: .leading, spacing: 0) {
                     // Title (26pt semibold) + RatingBadge + optional collapsed inspector actions
-                    HStack(alignment: .top, spacing: 8) {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text(title)
-                                .font(.system(size: TidyreelTypeScale.title, weight: .semibold))
-                                .tracking(-0.3)
-                                .foregroundStyle(palette.text)
-                                .lineLimit(2)
-
-                            if let rating, rating > 0 {
-                                RatingBadgeView(value: rating)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if !showInspector {
-                            HStack(spacing: 6) {
-                                SecondaryActionButton(
-                                    l10n.tr("重新搜索 TMDB", "Search TMDB"),
-                                    systemImage: "magnifyingglass",
-                                    action: onSearchTMDB
-                                )
-                                SecondaryActionButton(
-                                    l10n.tr("展开作品操作", "Show Inspector"),
-                                    systemImage: "sidebar.right",
-                                    action: onExpandInspector
-                                )
-                            }
-                        }
-                    }
+                    titleRow(title, rating: rating)
 
                     // Original / English subtitle
                     if let origTitle, !origTitle.isEmpty, origTitle != title {
@@ -162,26 +97,7 @@ struct WorkHeaderCard: View {
                     }
 
                     // Framed metadata chips (`palette.panel.opacity(0.7)` + `0.5pt` `palette.line`)
-                    HStack(spacing: 6) {
-                        ForEach(Array(metaChips.enumerated()), id: \.offset) { _, chip in
-                            Text(chip.text)
-                                .font(.system(size: TidyreelTypeScale.small))
-                                .monospacedDigit()
-                                .foregroundStyle(chip.isWarning ? palette.warning : palette.text)
-                                .lineLimit(1)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(
-                                    RoundedRectangle(cornerRadius: TidyreelRadii.sm, style: .continuous)
-                                        .fill(palette.panel.opacity(0.7))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: TidyreelRadii.sm, style: .continuous)
-                                        .strokeBorder(palette.line, lineWidth: hairlineWidth)
-                                )
-                        }
-                    }
-                    .padding(.top, 8)
+                    metadataRow(metaChips)
 
                     // 220pt TV completeness progress bar
                     if isTv, match != nil, let comp, let frac = comp.progressFraction {
@@ -230,6 +146,102 @@ struct WorkHeaderCard: View {
             RoundedRectangle(cornerRadius: TidyreelRadii.xl, style: .continuous)
                 .strokeBorder(palette.line, lineWidth: hairlineWidth)
         )
+    }
+
+    private func backdrop(path backdropPath: String?) -> some View {
+        GeometryReader { geo in
+            if let backdropPath, !backdropPath.isEmpty {
+                ZStack {
+                    DownsampledArtworkView(
+                        tmdbPath: backdropPath,
+                        sizeBucket: "w1280",
+                        width: max(1, geo.size.width),
+                        height: max(1, geo.size.height),
+                        cornerRadius: 0,
+                        alignment: .topTrailing,
+                        showsBorder: false
+                    )
+                    LinearGradient(
+                        stops: [
+                            .init(color: palette.panel.opacity(0.97), location: 0.0),
+                            .init(color: palette.panel.opacity(0.86), location: 0.50),
+                            .init(color: palette.panel.opacity(0.18), location: 1.0),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    LinearGradient(
+                        colors: [
+                            palette.panel.opacity(0.90),
+                            palette.panel.opacity(0.0),
+                        ],
+                        startPoint: .bottom,
+                        endPoint: .center
+                    )
+                }
+            } else {
+                LinearGradient(
+                    colors: [palette.accentSoft, palette.panel],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        }
+    }
+
+    private func titleRow(_ title: String, rating: Double?) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(title)
+                    .font(.system(size: TidyreelTypeScale.title, weight: .semibold))
+                    .tracking(-0.3)
+                    .foregroundStyle(palette.text)
+                    .lineLimit(2)
+
+                if let rating, rating > 0 {
+                    RatingBadgeView(value: rating)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !showInspector {
+                HStack(spacing: 6) {
+                    SecondaryActionButton(
+                        l10n.tr("重新搜索 TMDB", "Search TMDB"),
+                        systemImage: "magnifyingglass",
+                        action: onSearchTMDB
+                    )
+                    SecondaryActionButton(
+                        l10n.tr("展开作品操作", "Show Inspector"),
+                        systemImage: "sidebar.right",
+                        action: onExpandInspector
+                    )
+                }
+            }
+        }
+    }
+
+    private func metadataRow(_ metaChips: [(text: String, isWarning: Bool)]) -> some View {
+        HStack(spacing: 6) {
+            ForEach(Array(metaChips.enumerated()), id: \.offset) { _, chip in
+                Text(chip.text)
+                    .font(.system(size: TidyreelTypeScale.small))
+                    .monospacedDigit()
+                    .foregroundStyle(chip.isWarning ? palette.warning : palette.text)
+                    .lineLimit(1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: TidyreelRadii.sm, style: .continuous)
+                            .fill(palette.panel.opacity(0.7))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TidyreelRadii.sm, style: .continuous)
+                            .strokeBorder(palette.line, lineWidth: hairlineWidth)
+                    )
+            }
+        }
+        .padding(.top, 8)
     }
 }
 

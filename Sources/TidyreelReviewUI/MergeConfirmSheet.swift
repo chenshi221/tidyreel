@@ -49,92 +49,7 @@ struct MergeConfirmSheet: View {
             ScrollView {
                 LazyVStack(spacing: 10) {
                     ForEach(merges, id: \.group) { merge in
-                        let g = groupsById[merge.group]
-                        let match = g.flatMap { effectiveMatch($0, review?.decisions[$0.id]) }
-                        let other = merge.withGroup.flatMap { groupsById[$0] }
-                        let keepSeparate = separateGroupIds.contains(merge.group)
-
-                        PanelBox(
-                            padding: EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12),
-                            framed: true
-                        ) {
-                            HStack(alignment: .top, spacing: 12) {
-                                DownsampledArtworkView(
-                                    tmdbPath: match?.posterPath,
-                                    width: 40,
-                                    height: 60,
-                                    cornerRadius: 5,
-                                    fallbackSystemImage: "tv"
-                                )
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    let name = match?.title ?? g?.anchorTitle ?? merge.group.value
-                                    let yearStr = match?.year.map { " (\($0))" } ?? ""
-                                    Text(l10n.isEn ? "\(name)\(yearStr)" : "《\(name)》\(yearStr)")
-                                        .font(.system(size: TidyreelTypeScale.body, weight: .medium))
-                                        .foregroundStyle(palette.text)
-
-                                    Text(
-                                        keepSeparate
-                                            ? separatedFolderPreview(merge: merge, group: g)
-                                            : l10n.tr("合并到 \(merge.into)", "Merge into \(merge.into)")
-                                    )
-                                    .font(.system(size: TidyreelTypeScale.small))
-                                    .foregroundStyle(palette.text)
-                                    .textSelection(.enabled)
-
-                                    if merge.exists {
-                                        Text(existingSummaryText(for: merge.into))
-                                            .font(.system(size: TidyreelTypeScale.small))
-                                            .foregroundStyle(palette.textMuted)
-                                    } else if let other {
-                                        Text(
-                                            l10n.tr(
-                                                "和本次的 \(other.rootDir) 放在一起",
-                                                "Combined with \(other.rootDir) from this batch"
-                                            )
-                                        )
-                                        .font(.system(size: TidyreelTypeScale.small))
-                                        .foregroundStyle(palette.textMuted)
-                                    }
-
-                                    if let adding = addingByGroup[merge.group] {
-                                        Text(
-                                            l10n.tr(
-                                                "本次加入：\(describeEpisodeMap(adding, l10n: l10n))",
-                                                "Adding: \(describeEpisodeMap(adding, l10n: l10n))"
-                                            )
-                                        )
-                                        .font(.system(size: TidyreelTypeScale.small))
-                                        .foregroundStyle(palette.textMuted)
-                                    }
-
-                                    if let g {
-                                        Text(l10n.tr("本次来源：\(g.rootDir)", "Source: \(g.rootDir)"))
-                                            .font(.system(size: TidyreelTypeScale.small))
-                                            .foregroundStyle(palette.textMuted)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-                                }
-
-                                Spacer(minLength: 8)
-
-                                SlidingSegmented(
-                                    options: [
-                                        (false, l10n.tr("合并", "Merge")),
-                                        (true, l10n.tr("分开保留", "Keep Separate")),
-                                    ],
-                                    selection: keepSeparate
-                                ) { wantSeparate in
-                                    if wantSeparate {
-                                        separateGroupIds.insert(merge.group)
-                                    } else {
-                                        separateGroupIds.remove(merge.group)
-                                    }
-                                }
-                            }
-                        }
+                        mergeRow(merge, review: review)
                     }
                 }
             }
@@ -232,6 +147,95 @@ struct MergeConfirmSheet: View {
                 existingFolderStates[d] = .loaded(eps)
             } catch {
                 existingFolderStates[d] = .failed
+            }
+        }
+    }
+
+    private func mergeRow(_ merge: PlanMerge, review: TaskReview?) -> some View {
+        let g = groupsById[merge.group]
+        let match = g.flatMap { effectiveMatch($0, review?.decisions[$0.id]) }
+        let other = merge.withGroup.flatMap { groupsById[$0] }
+        let keepSeparate = separateGroupIds.contains(merge.group)
+
+        return PanelBox(
+            padding: EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12),
+            framed: true
+        ) {
+            HStack(alignment: .top, spacing: 12) {
+                DownsampledArtworkView(
+                    tmdbPath: match?.posterPath,
+                    width: 40,
+                    height: 60,
+                    cornerRadius: 5,
+                    fallbackSystemImage: "tv"
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    let name = match?.title ?? g?.anchorTitle ?? merge.group.value
+                    let yearStr = match?.year.map { " (\($0))" } ?? ""
+                    Text(l10n.isEn ? "\(name)\(yearStr)" : "《\(name)》\(yearStr)")
+                        .font(.system(size: TidyreelTypeScale.body, weight: .medium))
+                        .foregroundStyle(palette.text)
+
+                    Text(
+                        keepSeparate
+                            ? separatedFolderPreview(merge: merge, group: g)
+                            : l10n.tr("合并到 \(merge.into)", "Merge into \(merge.into)")
+                    )
+                    .font(.system(size: TidyreelTypeScale.small))
+                    .foregroundStyle(palette.text)
+                    .textSelection(.enabled)
+
+                    if merge.exists {
+                        Text(existingSummaryText(for: merge.into))
+                            .font(.system(size: TidyreelTypeScale.small))
+                            .foregroundStyle(palette.textMuted)
+                    } else if let other {
+                        Text(
+                            l10n.tr(
+                                "和本次的 \(other.rootDir) 放在一起",
+                                "Combined with \(other.rootDir) from this batch"
+                            )
+                        )
+                        .font(.system(size: TidyreelTypeScale.small))
+                        .foregroundStyle(palette.textMuted)
+                    }
+
+                    if let adding = addingByGroup[merge.group] {
+                        Text(
+                            l10n.tr(
+                                "本次加入：\(describeEpisodeMap(adding, l10n: l10n))",
+                                "Adding: \(describeEpisodeMap(adding, l10n: l10n))"
+                            )
+                        )
+                        .font(.system(size: TidyreelTypeScale.small))
+                        .foregroundStyle(palette.textMuted)
+                    }
+
+                    if let g {
+                        Text(l10n.tr("本次来源：\(g.rootDir)", "Source: \(g.rootDir)"))
+                            .font(.system(size: TidyreelTypeScale.small))
+                            .foregroundStyle(palette.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                SlidingSegmented(
+                    options: [
+                        (false, l10n.tr("合并", "Merge")),
+                        (true, l10n.tr("分开保留", "Keep Separate")),
+                    ],
+                    selection: keepSeparate
+                ) { wantSeparate in
+                    if wantSeparate {
+                        separateGroupIds.insert(merge.group)
+                    } else {
+                        separateGroupIds.remove(merge.group)
+                    }
+                }
             }
         }
     }
