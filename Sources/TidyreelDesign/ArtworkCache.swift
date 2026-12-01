@@ -82,7 +82,8 @@ public actor ArtworkCache {
     public static let shared = ArtworkCache()
 
     private static let pixelBuckets = [64, 128, 256, 384, 512, 768, 1280, 1600]
-    private static let maxConcurrentOperations = 8
+    private static let maxDownloads = 4
+    private static let maxDecodes = 2
     private static let negativeCacheTTL: TimeInterval = 10 * 60
     private static let diskMaxBytes: Int64 = 250 * 1024 * 1024
     private static let diskTargetBytes: Int64 = 200 * 1024 * 1024
@@ -100,7 +101,8 @@ public actor ArtworkCache {
     private var downloadWaiters: [URL: WaiterState] = [:]
     private var inFlightDecodes: [String: Task<NSImage?, Never>] = [:]
     private var decodeWaiters: [String: WaiterState] = [:]
-    private var negativeCache: [URL: Date] = [:]
+    private var negativeCache = LRUCache<URL, Date>(capacity: 1024)
+    private let pressure = MemoryPressureMonitor()
     private let downloadGate: ConcurrencyGate
     private let decodeGate: ConcurrencyGate
     private var nextID: UInt64 = 0
@@ -114,9 +116,9 @@ public actor ArtworkCache {
 
     public init() {
         memoryCache.countLimit = 240
-        memoryCache.totalCostLimit = 32 * 1024 * 1024 // 32 MB strict RAM cap for decoded thumbnails
-        self.downloadGate = ConcurrencyGate(limit: Self.maxConcurrentOperations)
-        self.decodeGate = ConcurrencyGate(limit: Self.maxConcurrentOperations)
+        memoryCache.totalCostLimit = 32 * 1024 * 1024 // Decoded bitmap cost target
+        self.downloadGate = ConcurrencyGate(limit: Self.maxDownloads)
+        self.decodeGate = ConcurrencyGate(limit: Self.maxDecodes)
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
@@ -127,6 +129,7 @@ public actor ArtworkCache {
         cfg.timeoutIntervalForRequest = 15
         cfg.urlCache = nil
         self.session = URLSession(configuration: cfg)
+        pressure.start { [weak self] in Task { await self?.releaseMemory() } }
     }
 
     deinit {
@@ -270,14 +273,7 @@ public actor ArtworkCache {
                     }
                     await decodeGate.release()
                     if let (image, cost) = decoded,
-                       !Task.isCancelled,
-                       await self.isCurrentGeneration(generation),
-                       !Task.isCancelled {
-                        self.memoryCache.setObject(
-                            image,
-                            forKey: decodeKey as NSString,
-                            cost: max(1024, cost)
-                        )
+                       await self.storeThumbnail(image, cost: cost, key: decodeKey, generation: generation) {
                         decodedImage = image
                     }
                 }
@@ -333,6 +329,17 @@ public actor ArtworkCache {
         try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
     }
 
+    private func storeThumbnail(_ image: NSImage, cost: Int, key: String, generation: UInt64) -> Bool {
+        guard !Task.isCancelled, cacheGeneration == generation else { return false }
+        memoryCache.setObject(image, forKey: key as NSString, cost: cost)
+        return true
+    }
+
+    func releaseMemory() {
+        negativeCache.removeAll()
+        memoryCache.removeAllObjects()
+    }
+
     private func allocateID() -> UInt64 {
         nextID &+= 1
         return nextID
@@ -342,8 +349,8 @@ public actor ArtworkCache {
         generation == cacheGeneration
     }
 
-    private func isNegativelyCached(_ url: URL) -> Bool {
-        guard let failedAt = negativeCache[url] else { return false }
+    func isNegativelyCached(_ url: URL) -> Bool {
+        guard let failedAt = negativeCache.get(url) else { return false }
         if Date().timeIntervalSince(failedAt) < Self.negativeCacheTTL {
             return true
         }
@@ -351,13 +358,9 @@ public actor ArtworkCache {
         return false
     }
 
-    private func recordNegativeResult(for url: URL, generation: UInt64) {
+    func recordNegativeResult(for url: URL, generation: UInt64) {
         guard generation == cacheGeneration else { return }
-        let now = Date()
-        negativeCache[url] = now
-        if negativeCache.count > 1024 {
-            negativeCache = negativeCache.filter { now.timeIntervalSince($0.value) < Self.negativeCacheTTL }
-        }
+        negativeCache.put(url, Date())
     }
 
     private func finishDownloadTask(url: URL, taskID: UInt64) {
@@ -488,7 +491,10 @@ public actor ArtworkCache {
         try? mutableURL.setResourceValues(values)
     }
 
-    private nonisolated static func pruneDiskCache(in diskDir: URL) {
+    nonisolated static func pruneDiskCache(
+        in diskDir: URL, maximumBytes: Int64 = diskMaxBytes,
+        targetBytes: Int64 = diskTargetBytes, batchSize: Int = 512
+    ) {
         let fm = FileManager.default
         let keys: [URLResourceKey] = [
             .isRegularFileKey,
@@ -497,54 +503,50 @@ public actor ArtworkCache {
             .contentModificationDateKey,
             .contentAccessDateKey,
         ]
-        guard let urls = try? fm.contentsOfDirectory(
-            at: diskDir,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return
-        }
-
         let keySet = Set(keys)
         let now = Date()
-        var entries: [(url: URL, size: Int64, lastUsed: Date)] = []
-        entries.reserveCapacity(urls.count)
-        var totalBytes: Int64 = 0
-
-        for fileURL in urls {
-            if Task.isCancelled { return }
-            guard let values = try? fileURL.resourceValues(forKeys: keySet),
-                  values.isRegularFile == true else {
-                continue
+        var pruning = false
+        precondition(batchSize > 0)
+        repeat {
+            guard let urls = fm.enumerator(at: diskDir, includingPropertiesForKeys: keys,
+                                           options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]) else { return }
+            var oldest: [(url: URL, size: Int64, date: Date)] = []
+            var total: Int64 = 0
+            for case let url as URL in urls {
+                if Task.isCancelled { return }
+                autoreleasepool {
+                    guard let values = try? url.resourceValues(forKeys: keySet), values.isRegularFile == true else { return }
+                    let date = max(values.contentModificationDate ?? .distantPast, values.contentAccessDate ?? .distantPast)
+                    if now.timeIntervalSince(date) > diskMaxAge {
+                        try? fm.removeItem(at: url)
+                        return
+                    }
+                    let size = Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+                    guard size > 0 else { return }
+                    total += size
+                    oldest.append((url, size, date))
+                    if oldest.count == batchSize * 2 {
+                        oldest.sort { $0.date < $1.date }
+                        oldest.removeLast(batchSize)
+                    }
+                }
             }
-            let size = Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-            let modDate = values.contentModificationDate ?? .distantPast
-            let accessDate = values.contentAccessDate ?? .distantPast
-            let lastUsed = max(modDate, accessDate)
-
-            if now.timeIntervalSince(lastUsed) > diskMaxAge {
-                try? fm.removeItem(at: fileURL)
-                continue
+            guard total > (pruning ? targetBytes : maximumBytes) else { return }
+            pruning = true
+            oldest.sort { $0.date < $1.date }
+            var removed = false
+            for item in oldest.prefix(batchSize) {
+                if Task.isCancelled || total <= targetBytes { return }
+                if (try? fm.removeItem(at: item.url)) != nil {
+                    total -= item.size
+                    removed = true
+                }
             }
-            totalBytes += size
-            entries.append((url: fileURL, size: size, lastUsed: lastUsed))
-        }
-
-        guard totalBytes > diskMaxBytes else { return }
-        entries.sort { $0.lastUsed < $1.lastUsed }
-
-        for entry in entries {
-            if Task.isCancelled || totalBytes <= diskTargetBytes { break }
-            do {
-                try fm.removeItem(at: entry.url)
-                totalBytes -= entry.size
-            } catch {
-                // Ignore entries removed concurrently.
-            }
-        }
+            if !removed || total <= targetBytes { return }
+        } while !Task.isCancelled
     }
 
-    private nonisolated static func downsample(data: Data, maxPixelSize: Int) -> (NSImage, Int)? {
+    nonisolated static func downsample(data: Data, maxPixelSize: Int) -> (NSImage, Int)? {
         let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let src = CGImageSourceCreateWithData(data as CFData, srcOpts as CFDictionary) else {
             return nil
@@ -560,7 +562,7 @@ public actor ArtworkCache {
         }
         let cost = cgImg.bytesPerRow * cgImg.height
         let image = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
-        return (image, max(1024, cost))
+        return (image, cost)
     }
 }
 

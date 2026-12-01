@@ -274,6 +274,12 @@ struct FileBrowserView: View {
         .onAppear {
             consumePendingJumpRequestIfNeeded()
         }
+        .onDisappear {
+            rawEntries = []
+            displayedEntries = []
+            simplifiedLowerNames = [:]
+            autoOrganizedPaths = []
+        }
         .onChange(of: store.browserJumpRequest) { _, _ in
             consumePendingJumpRequestIfNeeded()
         }

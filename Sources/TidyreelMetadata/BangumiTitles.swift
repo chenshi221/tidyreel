@@ -4,6 +4,33 @@ import TidyreelModels
 private let bangumiWhitespaceRegex = try! NSRegularExpression(pattern: #"\s+"#)
 private let bangumiLatinWordRegex = try! NSRegularExpression(pattern: #"[A-Za-z]{4,}"#)
 
+/// Oversized title lists are still returned to callers and can be served by the disk cache.
+struct AltTitleMemoryCache {
+    private var entries = LRUCache<String, (titles: [String], expiresAt: Date)>(capacity: 1000)
+
+    mutating func put(_ titles: [String], for key: String, expiresAt: Date) {
+        var remaining = 8192 - key.utf8.count
+        guard remaining >= 0 else { return }
+        for title in titles {
+            remaining -= MemoryLayout<String>.stride
+            guard title.utf8.count <= remaining else { return }
+            remaining -= title.utf8.count
+        }
+        entries.put(key, (titles, expiresAt))
+    }
+
+    mutating func titles(for key: String, now: Date) -> [String]? {
+        guard let entry = entries.get(key) else { return nil }
+        guard now < entry.expiresAt else {
+            entries.remove(key)
+            return nil
+        }
+        return entry.titles
+    }
+
+    mutating func removeAll() { entries.removeAll() }
+}
+
 enum AltTitleCacheCodec {
     static let positiveTTL: TimeInterval = 14 * 24 * 60 * 60
     static let negativeTTL: TimeInterval = 24 * 60 * 60
@@ -41,11 +68,6 @@ enum AltTitleCacheCodec {
 /// Bangumi (`bgm.tv`) public API alt-title lookup for anime Chinese/Japanese canonical names and synonyms.
 public final class BangumiTitles: AltTitleSource, Sendable {
     private actor Engine {
-        private struct CachedTitles: Sendable {
-            let titles: [String]
-            let expiresAt: Date
-        }
-
         private struct InFlightEntry: Sendable {
             let token: UInt64
             let task: SharedRead<[String]>
@@ -57,11 +79,10 @@ public final class BangumiTitles: AltTitleSource, Sendable {
         private let userAgent: String
         private let sleeper: @Sendable (TimeInterval) async throws -> Void
 
-        private static let maxCacheEntries = 1000
         private static let cacheKeyPrefix = "bgm:"
         private static let requestTimeout: TimeInterval = 12
 
-        private var memoryCache = LRUCache<String, CachedTitles>(capacity: maxCacheEntries)
+        private var memoryCache = AltTitleMemoryCache()
         private var inFlight: [String: InFlightEntry] = [:]
         private var tokenCounter: UInt64 = 0
         private var nextSlot: Date = .distantPast
@@ -100,12 +121,7 @@ public final class BangumiTitles: AltTitleSource, Sendable {
             let normalized = collapseBangumiWhitespace(query.trimmingCharacters(in: .whitespacesAndNewlines))
             if normalized.isEmpty || Task.isCancelled { return [] }
             let key = normalized.lowercased()
-            if let hit = memoryCache.get(key) {
-                if currentTime() < hit.expiresAt {
-                    return hit.titles
-                }
-                memoryCache.remove(key)
-            }
+            if let titles = memoryCache.titles(for: key, now: currentTime()) { return titles }
 
             if let existing = inFlight[key], !existing.task.isCancelled {
                 return (try? await existing.task.value()) ?? []
@@ -122,14 +138,14 @@ public final class BangumiTitles: AltTitleSource, Sendable {
                    let storedRaw = await store.get(persistentKey),
                    let decoded = AltTitleCacheCodec.decode(storedRaw, now: engine.currentTime()) {
                     try Task.checkCancellation()
-                    engine.memoryCache.put(key, CachedTitles(titles: decoded.titles, expiresAt: decoded.expiresAt))
+                    engine.memoryCache.put(decoded.titles, for: key, expiresAt: decoded.expiresAt)
                     return decoded.titles
                 }
                 let (titles, shouldCache) = await engine.fetch(normalized)
                 if shouldCache && !Task.isCancelled {
                     let now = engine.currentTime()
                     let expiresAt = now.addingTimeInterval(AltTitleCacheCodec.ttl(for: titles))
-                    engine.memoryCache.put(key, CachedTitles(titles: titles, expiresAt: expiresAt))
+                    engine.memoryCache.put(titles, for: key, expiresAt: expiresAt)
                     if let store = engine.cacheStore,
                        let encoded = AltTitleCacheCodec.encode(titles: titles, at: now) {
                         await store.put(persistentKey, json: encoded)

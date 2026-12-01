@@ -55,7 +55,19 @@ public final class HealthSessionRegistry {
 
     private var entries: [Entry] = []
 
-    private init() {}
+    private let pressure = MemoryPressureMonitor()
+
+    private init() {
+        pressure.start { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.entries.removeAll { $0.store == nil }
+                for entry in self.entries where entry.store?.selectedTab != .health {
+                    entry.controller.releaseReportIfIdle()
+                }
+            }
+        }
+    }
 
     public func controller(for store: AppStore) -> HealthSessionController {
         entries.removeAll { $0.store == nil }

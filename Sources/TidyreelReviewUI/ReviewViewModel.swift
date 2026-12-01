@@ -127,9 +127,9 @@ final class ReviewViewModel {
 
     // Metadata caches
     private(set) var fetchedShows: [Int: ShowDetail] = [:]
-    private(set) var seasonEpisodesCache: [SeasonEpisodesCacheKey: [Int: Episode]] = [:]
-    private(set) var seasonAirDatesCache: [SeasonEpisodesCacheKey: [Int: String]] = [:]
-    private(set) var episodeGroupsCache: [Int: EpisodeGroupsLoadState] = [:]
+    private(set) var seasonEpisodesCache = LRUCache<SeasonEpisodesCacheKey, [Int: Episode]>(capacity: 64)
+    private(set) var seasonAirDatesCache = LRUCache<SeasonEpisodesCacheKey, [Int: String]>(capacity: 64)
+    private(set) var episodeGroupsCache = LRUCache<Int, EpisodeGroupsLoadState>(capacity: 128)
 
     // Cached group-list projections (recomputed only when review/index/searchQuery/leftTab/filter/fetchedShows/threshold change)
     private(set) var matchedGroups: [MediaGroup] = []
@@ -174,8 +174,8 @@ final class ReviewViewModel {
     @ObservationIgnored private var rawGroupById: [GroupId: MediaGroup] = [:]
     @ObservationIgnored private var effectiveGroupById: [GroupId: MediaGroup] = [:]
     @ObservationIgnored private var allEffectiveGroups: [MediaGroup] = []
-    @ObservationIgnored private var episodeRowDisplayCache: [String: EpisodeRowDisplay] = [:]
-    @ObservationIgnored private var sidecarRowDisplayCache: [String: SidecarRowDisplay] = [:]
+    @ObservationIgnored private var episodeRowDisplayCache = LRUCache<String, EpisodeRowDisplay>(capacity: 512)
+    @ObservationIgnored private var sidecarRowDisplayCache = LRUCache<String, SidecarRowDisplay>(capacity: 512)
     @ObservationIgnored private var rowDisplayCachePalette: TidyreelPalette?
     @ObservationIgnored private var rowDisplayCacheL10n: AppL10n?
     @ObservationIgnored private var rowDisplayCacheThreshold: Double = -1
@@ -229,6 +229,15 @@ final class ReviewViewModel {
     }
 
     func cleanupOnDisappear() {
+        updateSeq += 1
+        withSuppressedRecompute {
+            review = nil
+            index = nil
+            multiSelectedPaths = []
+            expandedVideoPaths = []
+            activeSheet = nil
+        }
+        clearAllProjections()
         cancelAndClearMetadataCaches()
     }
 
@@ -255,8 +264,8 @@ final class ReviewViewModel {
     }
 
     private func invalidateRowDisplayCache() {
-        episodeRowDisplayCache.removeAll(keepingCapacity: true)
-        sidecarRowDisplayCache.removeAll(keepingCapacity: true)
+        episodeRowDisplayCache.removeAll()
+        sidecarRowDisplayCache.removeAll()
     }
 
     private func clearAllProjections() {
@@ -327,6 +336,7 @@ final class ReviewViewModel {
         var targets: [AssignGroupTarget] = []
         targets.reserveCapacity(review.scan.groups.count)
 
+        var obsoleteShows = Set(fetchedShows.keys)
         for raw in review.scan.groups {
             rawById[raw.id] = raw
             let d = review.decisions[raw.id]
@@ -340,11 +350,13 @@ final class ReviewViewModel {
             multiVideoMap[eg.id] = hasMultipleVideos(eg)
 
             let m = effectiveMatch(eg, d)
+            if let id = m?.tmdbId { obsoleteShows.remove(id) }
             let title = m?.title ?? eg.anchorTitle
             let label = m?.year.map { "\(title) (\($0))" } ?? title
             targets.append(AssignGroupTarget(id: eg.id, label: label))
         }
 
+        for id in obsoleteShows { fetchedShows.removeValue(forKey: id) }
         rawGroupById = rawById
         effectiveGroupById = effById
         allEffectiveGroups = effList
@@ -665,7 +677,7 @@ final class ReviewViewModel {
             l10n: l10n,
             confidenceThreshold: confidenceThreshold
         )
-        if let cached = episodeRowDisplayCache[row.file.path] {
+        if let cached = episodeRowDisplayCache.get(row.file.path) {
             return cached
         }
 
@@ -716,7 +728,7 @@ final class ReviewViewModel {
             conflictDetail: conflictDetail,
             tooltipText: tooltipLines.joined(separator: "\n")
         )
-        episodeRowDisplayCache[row.file.path] = built
+        episodeRowDisplayCache.put(row.file.path, built)
         return built
     }
 
@@ -731,7 +743,7 @@ final class ReviewViewModel {
             l10n: l10n,
             confidenceThreshold: confidenceThreshold
         )
-        if let cached = sidecarRowDisplayCache[row.file.path] {
+        if let cached = sidecarRowDisplayCache.get(row.file.path) {
             return cached
         }
 
@@ -757,7 +769,7 @@ final class ReviewViewModel {
         }()
 
         let built = SidecarRowDisplay(diffText: diffText, roleIcon: roleIcon)
-        sidecarRowDisplayCache[row.file.path] = built
+        sidecarRowDisplayCache.put(row.file.path, built)
         return built
     }
 
@@ -1031,7 +1043,11 @@ final class ReviewViewModel {
 
     func ensureSeasonEpisodesLoaded(store: AppStore, tmdbId: Int, season: Int) {
         let key = SeasonEpisodesCacheKey(tmdbId: tmdbId, season: season)
-        guard seasonEpisodesCache[key] == nil, seasonFetchTasks[key] == nil else { return }
+        if seasonEpisodesCache.get(key) != nil {
+            _ = seasonAirDatesCache.get(key)
+            return
+        }
+        guard seasonFetchTasks[key] == nil else { return }
         let gen = fetchGeneration
         let provider = store.currentMetadataProvider()
         seasonFetchTasks[key] = Task { [weak self] in
@@ -1052,18 +1068,18 @@ final class ReviewViewModel {
                     datesByNum[ep.number] = formatted
                 }
             }
-            self.seasonEpisodesCache[key] = byNum
-            self.seasonAirDatesCache[key] = datesByNum
+            self.seasonEpisodesCache.put(key, byNum)
+            self.seasonAirDatesCache.put(key, datesByNum)
         }
     }
 
     func ensureEpisodeGroupsLoaded(store: AppStore, tmdbId: Int) {
-        if let existing = episodeGroupsCache[tmdbId] {
+        if let existing = episodeGroupsCache.get(tmdbId) {
             if case .failed = existing {} else { return }
         }
         guard episodeGroupFetchTasks[tmdbId] == nil else { return }
         let gen = fetchGeneration
-        episodeGroupsCache[tmdbId] = .loading
+        episodeGroupsCache.put(tmdbId, .loading)
         let provider = store.currentMetadataProvider()
         episodeGroupFetchTasks[tmdbId] = Task { [weak self] in
             defer {
@@ -1074,10 +1090,10 @@ final class ReviewViewModel {
             do {
                 let groups = try await provider.episodeGroups(tmdbId)
                 guard !Task.isCancelled, let self, self.fetchGeneration == gen else { return }
-                self.episodeGroupsCache[tmdbId] = .loaded(groups)
+                self.episodeGroupsCache.put(tmdbId, .loaded(groups))
             } catch {
                 guard !Task.isCancelled, let self, self.fetchGeneration == gen else { return }
-                self.episodeGroupsCache[tmdbId] = .failed(error.localizedDescription)
+                self.episodeGroupsCache.put(tmdbId, .failed(error.localizedDescription))
             }
         }
     }

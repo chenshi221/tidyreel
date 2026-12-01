@@ -150,7 +150,8 @@ public actor TmdbClient {
         query: [String: String]
     ) async throws -> [String: JSONValue] {
         if let store = cacheStore, let storedRaw = await store.get(key) {
-            if let parsed = await Self.parseObjectOffActor(from: storedRaw) {
+            let bytes = Data(storedRaw.utf8)
+            if let parsed = await Self.parseObjectOffActor(from: bytes) {
                 try Task.checkCancellation()
                 if let neg = Self.parseNegative404Sentinel(parsed, now: currentTime()) {
                     if !neg.expired {
@@ -158,7 +159,7 @@ public actor TmdbClient {
                         throw TmdbError(statusCode: 404, message: neg.message)
                     }
                 } else {
-                    putMemoryCache(key, .positive(Data(storedRaw.utf8)))
+                    putMemoryCache(key, .positive(bytes))
                     return parsed
                 }
             }
@@ -218,10 +219,6 @@ public actor TmdbClient {
 
     private static func parseObjectOffActor(from data: Data) async -> [String: JSONValue]? {
         JSONValue.parseObject(from: data)
-    }
-
-    private static func parseObjectOffActor(from string: String) async -> [String: JSONValue]? {
-        JSONValue.parseObject(from: string)
     }
 
     private static func parseNegative404Sentinel(

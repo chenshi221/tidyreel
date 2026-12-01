@@ -7,6 +7,35 @@ import TidyreelFakes
 
 @Suite("Integrated AppStore, SizeScanner & HealthScanner Tests")
 struct AppIntegrationTests {
+    @Test("Task cards retain at most 128 projections and refresh recency on use")
+    @MainActor
+    func taskCardBudget() throws {
+        let store = try AppStore.makeDemo()
+        let scan = ScanResult(connection: "c", roots: [], groups: [])
+        func update(_ n: Int) {
+            let id = TaskId("card-\(n)")
+            store.updateTaskCardMeta(id: id, review: TaskReview(id: id, scan: scan, decisions: [:], preview: RenamePlan(ops: [])))
+        }
+        for n in 0..<128 { update(n) }
+        update(0)
+        update(128)
+        #expect(store.taskCardMeta.count == 128)
+        #expect(store.taskCardMeta["card-1"] == nil)
+        #expect(store.taskCardMeta["card-0"] != nil)
+    }
+
+    @Test("Wide preview keeps 100 sorted paths and admits only the directory budget")
+    func widePreview() async {
+        let files = Dictionary(uniqueKeysWithValues: (0..<1000).map { ("/dir\($0)/movie.mkv", 0) })
+        let backend = MemoryStorageBackend(initialSizes: files)
+        let summary = await ScanPreviewService.preview(backend: backend, paths: ["/"], maxDirs: 3)
+        #expect(summary.dirs == 1000)
+        #expect(summary.topDirCount == 1000)
+        #expect(summary.topDirs == Array((0..<1000).map { "/dir\($0)" }.sorted().prefix(100)))
+        #expect(summary.videos == 2)
+        #expect(summary.truncated)
+    }
+
     @Test("Health deletion stops on WAL failure and leaves unattempted paths intact")
     @MainActor
     func journalHealthDeletion() async throws {

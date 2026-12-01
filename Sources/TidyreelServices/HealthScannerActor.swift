@@ -140,28 +140,23 @@ public actor HealthScannerActor {
         await onProgress?(HealthScanProgress(phase: .walking, message: "正在加载目录列表…", fraction: 0.08))
         var lastProgressEmit = ContinuousClock.now
 
-        var cachedByDir: [String: [RemoteEntry]] = [:]
+        let cutoff = Date().addingTimeInterval(-Self.cacheMaxAge)
         if fresh, let folderStatsStore {
             try? await folderStatsStore.deleteBelow(connection: connectionId, root: normRoot)
-        } else if !fresh, let folderStatsStore,
-                  let rows = try? await folderStatsStore.loadBelow(connection: connectionId, root: normRoot) {
-            let now = Date()
-            for (k, v) in rows where now.timeIntervalSince(v.scannedAt) <= Self.cacheMaxAge {
-                cachedByDir[normalizeDir(k)] = v.entries
-            }
         }
 
         var listings: [String: [RemoteEntry]] = [:]
         var skippedDirs: [String: String] = [:]
         var discDirs: Set<String> = []
-        var allFiles: [RemoteEntry] = []
+        var scannedFileCount = 0
+        var visitedOrder: [String] = []
         var allDirs: Set<String> = [normRoot]
         var dirsVisited = 0
         var pendingPersist: [CachedFolderRecord] = []
         var lastPersistFlush = ContinuousClock.now
 
         do {
-            try await withThrowingTaskGroup(of: (String, [RemoteEntry]?, String?).self) { group in
+            try await withThrowingTaskGroup(of: (String, [RemoteEntry]?, String?, Bool).self) { group in
                 var queue = [normRoot]
                 var head = 0
                 var active = 0
@@ -171,16 +166,17 @@ public actor HealthScannerActor {
                         let dir = queue[head]
                         head += 1
                         active += 1
-                        let preCached = cachedByDir[dir]
-                        group.addTask { [backend] in
-                            if let preCached { return (dir, preCached, nil) }
+                        group.addTask { [backend, folderStatsStore, connectionId] in
+                            if !fresh, let cached = try? await folderStatsStore?.freshListing(connection: connectionId, dir: dir, since: cutoff) {
+                                return (dir, cached, nil, true)
+                            }
                             do {
-                                return (dir, try await backend.list(dir, refresh: fresh), nil)
+                                return (dir, try await backend.list(dir, refresh: fresh), nil, false)
                             } catch let e as StorageError {
                                 if dir == normRoot || e.code == .unauthorized || e.code == .network || e.code == .rateLimited {
                                     throw e
                                 }
-                                return (dir, nil, e.message)
+                                return (dir, nil, e.message, false)
                             }
                         }
                     }
@@ -191,14 +187,14 @@ public actor HealthScannerActor {
                         queue.removeFirst(head)
                         head = 0
                     }
-                    guard let (dir, entriesOpt, skipMsg) = try await group.next() else { break }
+                    guard let (dir, entriesOpt, skipMsg, fromCache) = try await group.next() else { break }
                     active -= 1
                     if let skipMsg {
                         skippedDirs[dir] = skipMsg
                         continue
                     }
                     guard let entries = entriesOpt else { continue }
-                    if cachedByDir[dir] == nil && folderStatsStore != nil {
+                    if !fromCache && folderStatsStore != nil {
                         pendingPersist.append(CachedFolderRecord(
                             dirPath: dir,
                             entries: entries,
@@ -207,6 +203,7 @@ public actor HealthScannerActor {
                         ))
                     }
                     listings[dir] = entries
+                    visitedOrder.append(dir)
                     dirsVisited += 1
 
                     let hasDiscChild = entries.contains { e in
@@ -214,7 +211,7 @@ public actor HealthScannerActor {
                     }
                     if hasDiscChild && dir != "/" {
                         discDirs.insert(dir)
-                        allFiles.append(contentsOf: entries.filter { !$0.isDir })
+                        scannedFileCount += entries.lazy.filter { !$0.isDir }.count
                     } else {
                         for e in entries {
                             if e.isDir {
@@ -225,7 +222,7 @@ public actor HealthScannerActor {
                                     queue.append(child)
                                 }
                             } else {
-                                allFiles.append(e)
+                                scannedFileCount += 1
                             }
                         }
                     }
@@ -240,9 +237,9 @@ public actor HealthScannerActor {
                         lastProgressEmit = now
                         await onProgress?(HealthScanProgress(
                             phase: .walking,
-                            message: "已扫描 \(dirsVisited) 个目录 · \(allFiles.count) 个文件",
+                            message: "已扫描 \(dirsVisited) 个目录 · \(scannedFileCount) 个文件",
                             dirsVisited: dirsVisited,
-                            filesFound: allFiles.count,
+                            filesFound: scannedFileCount,
                             fraction: 0.40
                         ))
                     }
@@ -261,21 +258,15 @@ public actor HealthScannerActor {
             try? await folderStatsStore.saveBatch(connection: connectionId, records: finalPersist)
         }
 
-        // Staged memory release: walk cache and traversal queues are no longer needed.
-        cachedByDir.removeAll(keepingCapacity: false)
-
         if cancelledFlag || Task.isCancelled { throw HealthScanCancelledError() }
 
-        let scannedFileCount = allFiles.count
 
         // Classify locally
-        var filesByDir: [String: [RemoteEntry]] = [:]
         var junkFiles: [(RemoteEntry, String)] = []
         var videos: [ScannedVideo] = []
 
-        for e in allFiles {
+        for e in visitedOrder.lazy.compactMap({ listings[$0] }).joined() where !e.isDir {
             let dir = normalizeDir(dirOf(e.path))
-            filesByDir[dir, default: []].append(e)
             switch parser.classify(e.name) {
             case .video:
                 let chain = Self.ancestorChain(dir: dir, root: normRoot)
@@ -314,8 +305,7 @@ public actor HealthScannerActor {
             }
         }
 
-        // Staged memory release: raw flat file list has been partitioned into filesByDir/videos/junkFiles.
-        allFiles.removeAll(keepingCapacity: false)
+        visitedOrder.removeAll()
 
         for discDir in discDirs.sorted() {
             let parentDir = normalizeDir(dirOf(discDir))
@@ -323,7 +313,7 @@ public actor HealthScannerActor {
             var parsed = parser.parse(baseOf(discDir), parentDirs: parentChain.map(baseOf))
             parsed.isDisc = true
             parsed.kind = .movie
-            let sz = (filesByDir[discDir] ?? []).reduce(Int64(0)) { $0 + $1.size }
+            let sz = (listings[discDir] ?? []).lazy.filter { !$0.isDir }.reduce(Int64(0)) { $0 + $1.size }
             videos.append(ScannedVideo(
                 path: discDir,
                 name: baseOf(discDir),
@@ -355,8 +345,7 @@ public actor HealthScannerActor {
             filesFound: scannedFileCount,
             fraction: 0.80
         ))
-        let missingAssets = auditMissingAssets(works: works, filesByDir: filesByDir)
-        filesByDir.removeAll(keepingCapacity: false)
+        let missingAssets = auditMissingAssets(works: works, filesByDir: listings)
 
         await onProgress?(HealthScanProgress(
             phase: .checkingCleanup,
@@ -766,11 +755,14 @@ public actor HealthScannerActor {
         lowerNamesByDir.reserveCapacity(filesByDir.count)
         for (dir, entries) in filesByDir {
             var names = Set<String>()
-            names.reserveCapacity(entries.count)
-            for entry in entries {
-                names.insert(entry.name.lowercased())
+            for entry in entries where !entry.isDir {
+                let name = entry.name.lowercased()
+                if name.hasSuffix(".nfo") || Self.posterNames.contains(name)
+                    || ["-poster.jpg", "-poster.jpeg", "-poster.png", "-poster.webp"].contains(where: name.hasSuffix) {
+                    names.insert(name)
+                }
             }
-            lowerNamesByDir[dir] = names
+            if !names.isEmpty { lowerNamesByDir[dir] = names }
         }
 
         var issues: [MissingAssetIssue] = []

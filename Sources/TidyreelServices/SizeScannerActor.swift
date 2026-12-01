@@ -123,7 +123,7 @@ public actor SizeScannerActor {
     private var staleDirs: Set<String> = []
     private var invalidatedDirs: Set<String> = []
     private var invalidatedAncestors: Set<String> = []
-    private var memo: [MemoKey: FolderStats] = [:]
+    private var memo = LRUCache<MemoKey, FolderStats>(capacity: 4096)
     private var memoNaming: NamingProfile?
     private var skipped: [String: String] = [:]
     private var pendingPersist: [CachedFolderRecord] = []
@@ -173,7 +173,7 @@ public actor SizeScannerActor {
         staleDirs.removeAll(keepingCapacity: false)
         invalidatedDirs.removeAll(keepingCapacity: false)
         invalidatedAncestors.removeAll(keepingCapacity: false)
-        memo.removeAll(keepingCapacity: false)
+        memo.removeAll()
         memoNaming = nil
         pendingPersist.removeAll(keepingCapacity: false)
         hydratedRoots.removeAll()
@@ -510,7 +510,7 @@ public actor SizeScannerActor {
 
     private func buildSnapshot(for dir: String, naming: NamingProfile, errorMessage: String?) -> SizeScanSnapshot {
         if memoNaming != naming {
-            memo.removeAll(keepingCapacity: true)
+            memo.removeAll()
             memoNaming = naming
         }
         let rootInherited = inheritedOrganized(dir)
@@ -567,7 +567,7 @@ public actor SizeScannerActor {
         visiting: inout Set<String>
     ) -> FolderStats {
         let key = MemoKey(dir: dir, inheritedOrg: inheritedOrg)
-        if let hit = memo[key] { return hit }
+        if let hit = memo.get(key) { return hit }
         guard visiting.insert(dir).inserted else { return .zero }
         defer { visiting.remove(dir) }
 
@@ -578,7 +578,7 @@ public actor SizeScannerActor {
                 ? computeDirStats(e.path, inheritedOrg: org, naming: naming, visiting: &visiting)
                 : computeFileStats(e, inheritedOrg: org, naming: naming))
         }
-        memo[key] = sum
+        memo.put(key, sum)
         return sum
     }
 }

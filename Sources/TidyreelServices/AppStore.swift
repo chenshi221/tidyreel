@@ -245,7 +245,7 @@ public final class EngineRuntimeConfigBox: @unchecked Sendable {
         return provider
     }
 
-    func clearMetadataAndBackendCaches() async {
+    func clearMetadataAndBackendCaches(preservingRequests: Bool = false) async {
         let (provider, backends): (TmdbProvider?, [CachedBackend]) = lock.withLock {
             (_tmdbKeyCache?.provider, Array(_backendPool.values))
         }
@@ -253,7 +253,7 @@ public final class EngineRuntimeConfigBox: @unchecked Sendable {
             await provider.clearMemoryCache()
         }
         for backend in backends {
-            await backend.clear()
+            if preservingRequests { await backend.releaseMemory() } else { await backend.clear() }
         }
     }
 }
@@ -420,7 +420,7 @@ public final class AppStore {
     public var taskDetailOpenedFromSources: Bool = false
     public var openConnectionId: ConnectionId? = nil {
         didSet {
-            if let old = oldValue, old != openConnectionId, let scanner = sizeScanners[old] {
+            if let old = oldValue, old != openConnectionId, let scanner = sizeScanners.removeValue(forKey: old) {
                 Task {
                     await scanner.cancel()
                     await scanner.releaseMemoryCache()
@@ -472,10 +472,12 @@ public final class AppStore {
     private let demoBackend: (any StorageBackend)?
     private let clearArtworkCache: (@Sendable () async -> Void)?
     private var sizeScanners: [ConnectionId: SizeScannerActor] = [:]
-    private var watchTasksHandle: Task<Void, Never>?
+    private let pressure = MemoryPressureMonitor()
+    @ObservationIgnored private var watchTasksHandle: Task<Void, Never>?
     private var previousTaskStages: [TaskId: TaskStage] = [:]
-    private var cardMetaRequests: [TaskId: UUID] = [:]
-    private var pingRequests: [ConnectionId: UUID] = [:]
+    @ObservationIgnored private var cardMetaRequests: [TaskId: UUID] = [:]
+    @ObservationIgnored private var cardOrder = LRUCache<TaskId, Bool>(capacity: 128)
+    @ObservationIgnored private var pingRequests: [ConnectionId: UUID] = [:]
     private var isShutDown: Bool = false
 
     public var l10n: AppL10n {
@@ -687,6 +689,7 @@ public final class AppStore {
         self.taskManager = tm
         weakStoreBox.store = self
 
+        pressure.start { [weak self] in Task { await self?.releaseMemory() } }
         startWatchingTasks()
         Task { [weak self] in
             try? await tm.resumeInterrupted()
@@ -771,13 +774,17 @@ public final class AppStore {
     // MARK: - Lightweight Off-Main-Thread Task Card Metadata
 
     public func loadTaskCardMetaIfNeeded(_ id: TaskId) async {
-        guard taskCardMeta[id] == nil, cardMetaRequests[id] == nil,
+        if taskCardMeta[id] != nil {
+            _ = cardOrder.get(id)
+            return
+        }
+        guard cardMetaRequests[id] == nil,
               let stage = previousTaskStages[id], TaskCardMeta.isRecognizedStage(stage) else { return }
         await loadTaskCardMeta(id)
     }
 
     public func refreshTaskCardMeta(_ id: TaskId) {
-        Task { await loadTaskCardMeta(id) }
+        Task { [weak self] in await self?.loadTaskCardMeta(id) }
     }
 
     private func loadTaskCardMeta(_ id: TaskId) async {
@@ -786,14 +793,24 @@ public final class AppStore {
         let loaded = await sqliteTaskStore.loadCardMeta(ids: [id])
         guard cardMetaRequests[id] == request else { return }
         cardMetaRequests.removeValue(forKey: id)
-        if let meta = loaded[id] { taskCardMeta[id] = meta }
+        if let meta = loaded[id], previousTaskStages[id].map(TaskCardMeta.isRecognizedStage) == true {
+            cacheCard(meta, for: id)
+        }
     }
 
     public func updateTaskCardMeta(id: TaskId, review: TaskReview) {
         cardMetaRequests.removeValue(forKey: id)
-        taskCardMeta[id] = TaskCardMeta.from(scan: review.scan, decisions: review.decisions)
+        cacheCard(TaskCardMeta.from(scan: review.scan, decisions: review.decisions), for: id)
     }
 
+    private func cacheCard(_ meta: TaskCardMeta, for id: TaskId) {
+        if cardOrder.peek(id) == nil, cardOrder.count == cardOrder.capacity,
+           let oldest = cardOrder.removeOldest() {
+            taskCardMeta.removeValue(forKey: oldest.key)
+        }
+        cardOrder.put(id, true)
+        taskCardMeta[id] = meta
+    }
     // MARK: - Settings, Connections, Naming & TitleRules Mutations
 
     public func updateSettings(_ mutate: (inout AppSettings) -> Void) {
@@ -1043,6 +1060,19 @@ public final class AppStore {
         try? await folderStatsStore?.deleteDirs(connection: connection, dirs: dirs)
     }
 
+    private func releaseMemory() async {
+        guard !isShutDown else { return }
+        for (id, scanner) in sizeScanners where id != openConnectionId || selectedTab != .sources {
+            await scanner.releaseMemoryCache()
+        }
+        await configBox.clearMetadataAndBackendCaches(preservingRequests: true)
+        await altTitleProxy?.clearCache()
+        await (taskManager as? DefaultTaskManager)?.releaseIdleReviews()
+        try? await database.executeScript("PRAGMA shrink_memory")
+    }
+
+    deinit { watchTasksHandle?.cancel() }
+
     public func clearCaches() async {
         await clearArtworkCache?()
         if let tmdbCache { await tmdbCache.clear() }
@@ -1110,15 +1140,17 @@ public final class AppStore {
 
     private func applyTasksSnapshot(_ list: [TaskSummary], isInitial: Bool) {
         let oldStages = previousTaskStages
+        let nextStages = Dictionary(uniqueKeysWithValues: list.lazy.map { ($0.id, $0.stage) })
         if !isInitial {
             handleAutoRouteTransitions(nextList: list, previousStages: oldStages)
             emitStageTransitionToasts(nextList: list, previousStages: oldStages)
         }
-        previousTaskStages = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0.stage) })
+        previousTaskStages = nextStages
 
         for id in Set(taskCardMeta.keys).union(cardMetaRequests.keys) {
             if previousTaskStages[id].map(TaskCardMeta.isRecognizedStage) != true {
                 taskCardMeta.removeValue(forKey: id)
+                cardOrder.remove(id)
                 cardMetaRequests.removeValue(forKey: id)
             }
         }

@@ -7,11 +7,6 @@ private let subtitleSepRegex = try! NSRegularExpression(pattern: #"\s*[~～:：]
 /// AniList's public GraphQL API alt-title lookup for romaji/English/native anime names.
 public final class AniListTitles: AltTitleSource, Sendable {
     private actor Engine {
-        private struct CachedTitles: Sendable {
-            let titles: [String]
-            let expiresAt: Date
-        }
-
         private struct InFlightEntry: Sendable {
             let token: UInt64
             let task: SharedRead<[String]>
@@ -22,7 +17,6 @@ public final class AniListTitles: AltTitleSource, Sendable {
         private let minInterval: TimeInterval
         private let sleeper: @Sendable (TimeInterval) async throws -> Void
 
-        private static let maxCacheEntries = 1000
         private static let cacheKeyPrefix = "anilist:"
         private static let requestTimeout: TimeInterval = 12
         private static let graphqlQuery = """
@@ -37,7 +31,7 @@ query ($s: String) {
 }
 """
 
-        private var memoryCache = LRUCache<String, CachedTitles>(capacity: maxCacheEntries)
+        private var memoryCache = AltTitleMemoryCache()
         private var inFlight: [String: InFlightEntry] = [:]
         private var tokenCounter: UInt64 = 0
         private var nextSlot: Date = .distantPast
@@ -74,12 +68,7 @@ query ($s: String) {
             let normalized = collapseAniListWhitespace(query.trimmingCharacters(in: .whitespacesAndNewlines))
             if normalized.isEmpty || Task.isCancelled { return [] }
             let key = normalized.lowercased()
-            if let hit = memoryCache.get(key) {
-                if currentTime() < hit.expiresAt {
-                    return hit.titles
-                }
-                memoryCache.remove(key)
-            }
+            if let titles = memoryCache.titles(for: key, now: currentTime()) { return titles }
 
             if let existing = inFlight[key], !existing.task.isCancelled {
                 return (try? await existing.task.value()) ?? []
@@ -96,14 +85,14 @@ query ($s: String) {
                    let storedRaw = await store.get(persistentKey),
                    let decoded = AltTitleCacheCodec.decode(storedRaw, now: engine.currentTime()) {
                     try Task.checkCancellation()
-                    engine.memoryCache.put(key, CachedTitles(titles: decoded.titles, expiresAt: decoded.expiresAt))
+                    engine.memoryCache.put(decoded.titles, for: key, expiresAt: decoded.expiresAt)
                     return decoded.titles
                 }
                 let (titles, shouldCache) = await engine.fetch(normalized)
                 if shouldCache && !Task.isCancelled {
                     let now = engine.currentTime()
                     let expiresAt = now.addingTimeInterval(AltTitleCacheCodec.ttl(for: titles))
-                    engine.memoryCache.put(key, CachedTitles(titles: titles, expiresAt: expiresAt))
+                    engine.memoryCache.put(titles, for: key, expiresAt: expiresAt)
                     if let store = engine.cacheStore,
                        let encoded = AltTitleCacheCodec.encode(titles: titles, at: now) {
                         await store.put(persistentKey, json: encoded)

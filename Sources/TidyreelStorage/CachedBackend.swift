@@ -182,7 +182,7 @@ public actor CachedBackend: RangeReadableBackend {
         let task = Task<[RemoteEntry], Error> {
             try await innerBackend.list(key, refresh: refresh)
         }
-        if maxEntries > 0 {
+        if cache.count - resolvedDirectoryCount < maxEntries {
             // Pending listings have no known cost. Admit them to the LRU budget only once resolved.
             let node = LRUNode(key: key, id: entryId, at: now(), task: task)
             cache[key] = node
@@ -324,6 +324,15 @@ public actor CachedBackend: RangeReadableBackend {
                 break
             }
             cur = Self.normKey(posixDirname(cur))
+        }
+    }
+
+    /// Drop reusable listings while preserving outstanding callers and their singleflight tasks.
+    package func releaseMemory() {
+        var current = lruHead
+        while let node = current {
+            current = node.next
+            if node.resolvedNames != nil { removeNode(node) }
         }
     }
 

@@ -852,6 +852,17 @@ struct TmdbProviderTests {
         #expect(cooldownSleeps[1] >= 4.0 && cooldownSleeps[1] <= 5.05)
     }
 
+    @Test("Alternative title admission limits UTF-8 payloads and honors expiry")
+    func titleCacheAdmission() {
+        var cache = AltTitleMemoryCache()
+        let now = Date()
+        cache.put(["One"], for: "small", expiresAt: now.addingTimeInterval(1))
+        #expect(cache.titles(for: "small", now: now) == ["One"])
+        #expect(cache.titles(for: "small", now: now.addingTimeInterval(1)) == nil)
+        cache.put([String(repeating: "映", count: 3000)], for: "large", expiresAt: .distantFuture)
+        #expect(cache.titles(for: "large", now: now) == nil)
+    }
+
     // MARK: - Transport, LRUCache, clearMemoryCache, Negative 404 & Cache Keys
 
     @Test("URLSessionHTTPTransport uses ephemeral uncached session by default")

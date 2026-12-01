@@ -105,10 +105,10 @@ struct SQLiteDatabaseMigrationTests {
         #expect(journalRows.first?.first?.stringValue?.lowercased() == "wal")
 
         let cacheSizeRows = try await db.query("PRAGMA cache_size")
-        #expect(cacheSizeRows.first?.first == .integer(-16000))
+        #expect(cacheSizeRows.first?.first == .integer(-4096))
 
         let tempStoreRows = try await db.query("PRAGMA temp_store")
-        #expect(tempStoreRows.first?.first == .integer(2))
+        #expect(tempStoreRows.first?.first == .integer(1))
 
         let mmapRows = try await db.query("PRAGMA mmap_size")
         #expect((mmapRows.first?.first?.int64Value ?? -1) >= 0)
@@ -845,6 +845,18 @@ struct SQLiteHistoryStoreTests {
 
 @Suite("SQLiteTaskStore")
 struct SQLiteTaskStoreTests {
+    @Test("Legacy projection skips 10,000 grouped files and preserves decision precedence")
+    func legacyCardProjection() throws {
+        let file = #"{"path":"/heavy","name":"heavy"}"#
+        let files = Array(repeating: file, count: 10_000).joined(separator: ",")
+        let group = #"{"id":"a","rootDir":"/","anchorTitle":"A","match":{"tmdbId":1,"title":"A"},"files":[\#(files)]}"#
+        let scan = Data(#"{"connection":"c","groups":[\#(group)],"unassigned":[\#(file),{}]}"#.utf8)
+        let decisions = Data(#"{"a":{"match":{"tmdbId":2,"title":"B","posterPath":"/b"},"overrides":{}}}"#.utf8)
+        let projected = try #require(LegacyCardProjection.read(scan: scan, decisions: decisions))
+        #expect(projected == TaskCardMeta(works: [Candidate(tmdbId: 2, kind: .unknown, title: "B", posterPath: "/b")], unassignedCount: 1))
+        #expect(scan.count > 300_000)
+    }
+
     @Test("loadSummaries skips task_reviews, loadReview decodes lazily, and saveSummary preserves review & card_meta")
     func summaryVsReviewIsolationAndPreservation() async throws {
         let db = try SQLiteDatabase.inMemory()

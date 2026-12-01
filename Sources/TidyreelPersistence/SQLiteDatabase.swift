@@ -546,8 +546,8 @@ final class SQLiteConnection: @unchecked Sendable {
             try execScript("PRAGMA journal_mode = WAL")
         }
         try execScript("PRAGMA synchronous = NORMAL")
-        try execScript("PRAGMA cache_size = -16000")
-        try execScript("PRAGMA temp_store = MEMORY")
+        try execScript("PRAGMA cache_size = -4096")
+        try execScript("PRAGMA temp_store = FILE")
         if !isMemory {
             try execScript("PRAGMA mmap_size = 67108864")
         }

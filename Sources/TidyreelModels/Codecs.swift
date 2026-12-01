@@ -431,6 +431,10 @@ public enum TidyreelCodecs {
     }
 
     public static func scanToJson(_ s: ScanResult) throws -> String {
+        String(decoding: try scanToData(s), as: UTF8.self)
+    }
+
+    package static func scanToData(_ s: ScanResult) throws -> Data {
         try autoreleasepool {
             let obj: [String: Any] = [
                 "connection": s.connection.value,
@@ -453,15 +457,17 @@ public enum TidyreelCodecs {
                 },
                 "unassigned": s.unassigned.map(scanFileToDict),
             ]
-            let data = try JSONSerialization.data(withJSONObject: obj)
-            return String(decoding: data, as: UTF8.self)
+            return try JSONSerialization.data(withJSONObject: obj)
         }
     }
 
     public static func scanFromJson(_ text: String) throws -> ScanResult {
+        try scanFromData(Data(text.utf8))
+    }
+
+    package static func scanFromData(_ data: Data) throws -> ScanResult {
         try autoreleasepool {
-            guard let data = text.data(using: .utf8),
-                  let j = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let conn = j["connection"] as? String else {
                 throw CocoaError(.coderReadCorrupt)
             }

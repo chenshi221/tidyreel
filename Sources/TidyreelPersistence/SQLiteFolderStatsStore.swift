@@ -23,6 +23,22 @@ public final class SQLiteFolderStatsStore: FolderStatsCacheStore, Sendable {
         }
     }
 
+    /// Point lookup used by the health walker, including freshness in the query so stale
+    /// and unreachable subtrees never allocate decoded entry arrays.
+    package func freshListing(connection: ConnectionId, dir: String, since: Date) async throws -> [RemoteEntry]? {
+        try await db.withConnection { conn in
+            let stmt = try conn.prepareCached("""
+                SELECT entries_json FROM folder_stats_cache
+                WHERE connection_id = ? AND dir_path = ? AND scanned_at >= ?
+                """)
+            try stmt.bindText(1, connection.value)
+            try stmt.bindText(2, normalizeDir(dir))
+            try stmt.bindInt64(3, Int64(ceil(since.timeIntervalSince1970)))
+            guard try stmt.step(), let data = stmt.columnOptionalTextData(0) else { return nil }
+            return Self.decodeEntriesOrNil(data)
+        }
+    }
+
     /// Loads cached rows at or below `root` using an indexed B-tree prefix range scan
     /// on `PRIMARY KEY (connection_id, dir_path)`.
     public func loadBelow(connection: ConnectionId, root: String) async throws -> [String: CachedFolderRecord] {

@@ -75,6 +75,10 @@ struct RepoMapView: View {
             startOrAttachScan(fresh: false)
         }
         .onDisappear {
+            snapshot = SizeScanSnapshot(rootDir: dir)
+            cachedMapBlocks = []
+            cachedUnorganizedChildPaths = []
+            hasHydratedCurrentDir = false
             let activeTask = scanTask
             scanTask = nil
             activeTask?.cancel()
@@ -706,37 +710,41 @@ private func formatScanErrorText(_ rawError: String, l10n: AppL10n) -> String {
 }
 
 private func buildMapBlockItems(from children: [MapChildNode], l10n: AppL10n) -> [MapBlockItem] {
-    let positive = children
-        .filter { $0.stats.total > 0 }
-        .sorted { $0.stats.total > $1.stats.total }
-    guard !positive.isEmpty else { return [] }
-
-    var out: [MapBlockItem] = []
-    out.reserveCapacity(min(positive.count, maxVisibleMapBlocks + 1))
-
+    var largest: [MapChildNode] = []
     var restStats = FolderStats.zero
     var restCount = 0
 
-    for node in positive {
-        if out.count < maxVisibleMapBlocks {
-            let sz = formatBytesOrEmpty(node.stats.total)
-            out.append(
-                MapBlockItem(
-                    id: node.entry.path,
-                    entry: node.entry,
-                    label: node.entry.name,
-                    shortLabel: OrganicGeometry.shortMapLabel(node.entry.name),
-                    bytes: node.stats.total,
-                    caption: sz.isEmpty ? nil : sz,
-                    state: node.state,
-                    stats: node.stats,
-                    tooltipLines: buildBlockTooltipLines(name: node.entry.name, stats: node.stats, l10n: l10n)
-                )
-            )
-        } else {
-            restStats = restStats + node.stats
-            restCount += 1
+    func keepLargest() {
+        largest.sort { $0.stats.total > $1.stats.total }
+        if largest.count > maxVisibleMapBlocks {
+            for node in largest.dropFirst(maxVisibleMapBlocks) { restStats = restStats + node.stats }
+            restCount += largest.count - maxVisibleMapBlocks
+            largest.removeLast(largest.count - maxVisibleMapBlocks)
         }
+    }
+
+    for child in children where child.stats.total > 0 {
+        largest.append(child)
+        if largest.count == 2 * maxVisibleMapBlocks { keepLargest() }
+    }
+    keepLargest()
+    var out: [MapBlockItem] = []
+    out.reserveCapacity(largest.count + 1)
+    for node in largest {
+        let sz = formatBytesOrEmpty(node.stats.total)
+        out.append(
+            MapBlockItem(
+                id: node.entry.path,
+                entry: node.entry,
+                label: node.entry.name,
+                shortLabel: OrganicGeometry.shortMapLabel(node.entry.name),
+                bytes: node.stats.total,
+                caption: sz.isEmpty ? nil : sz,
+                state: node.state,
+                stats: node.stats,
+                tooltipLines: buildBlockTooltipLines(name: node.entry.name, stats: node.stats, l10n: l10n)
+            )
+        )
     }
 
     if restCount > 0 {
