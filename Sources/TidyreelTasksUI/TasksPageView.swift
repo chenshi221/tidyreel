@@ -231,6 +231,7 @@ public struct TasksPageView: View {
                             store.showToast(l10n.tr("已复制任务 ID", "Task ID copied"))
                         }
                     )
+                    .task(id: task.stage) { await store.loadTaskCardMetaIfNeeded(task.id) }
                 }
             }
         }

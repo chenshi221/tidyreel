@@ -210,7 +210,7 @@ private struct RecentlyOrganizedSection: View {
 
     private var recentDoneTasks: [TaskSummary] {
         Array(
-            store.tasks
+            store.tasks.lazy
                 .filter { $0.stage == .done || $0.stage == .partiallyFailed }
                 .prefix(3)
         )
@@ -539,10 +539,8 @@ private struct RecentOrganizedPosterCard: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .onAppear {
-            if store.taskCardMeta[task.id] == nil {
-                store.refreshTaskCardMeta(task.id)
-            }
+        .task(id: task.id) {
+            await store.loadTaskCardMetaIfNeeded(task.id)
         }
     }
 }

@@ -12,53 +12,68 @@ import TidyreelTasksUI
 @main
 struct TidyreelNativeApp: App {
     @NSApplicationDelegateAdaptor(TidyreelAppDelegate.self) private var appDelegate
-    @State private var store: AppStore = {
-        let token = BuiltInSecrets.tmdbToken
-        if let live = try? AppStore.openLive(
-            builtInTmdbToken: token,
+    @State private var store: AppStore?
+    @State private var isOpening = false
+
+    private var l10n: AppL10n { store?.l10n ?? .resolve(choice: .system) }
+
+    @MainActor
+    private func openStore() async {
+        guard !isOpening, store == nil else { return }
+        isOpening = true
+        let live = try? await AppStore.openLive(
+            builtInTmdbToken: BuiltInSecrets.tmdbToken,
             fetchArtworkBytes: { await ArtworkCache.shared.fetchRawBytes(url: $0) },
             clearArtworkCache: { await ArtworkCache.shared.clearAll() }
-        ) {
-            return live
-        }
-        return try! AppStore.makeDemo()
-    }()
+        )
+        let opened = live ?? (try! AppStore.makeDemo())
+        appDelegate.store = opened
+        store = opened
+    }
 
     var body: some Scene {
-        WindowGroup(store.l10n.appTitle) {
-            AppShellView(store: store)
-                .frame(minWidth: 1080, minHeight: 680)
-                .background(MainWindowConfigurator(title: store.l10n.appTitle))
-                .onAppear {
-                    appDelegate.store = store
+        WindowGroup(l10n.appTitle) {
+            Group {
+                if let store {
+                    AppShellView(store: store)
+                } else {
+                    ProgressView()
                 }
+            }
+            .frame(minWidth: 1080, minHeight: 680)
+            .background(MainWindowConfigurator(title: l10n.appTitle))
+            .task { await openStore() }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 800)
         .commands {
             CommandGroup(replacing: .saveItem) {
-                Button(store.l10n.tr("隐藏窗口", "Close Window")) {
+                Button(l10n.tr("隐藏窗口", "Close Window")) {
                     NSApp.keyWindow?.orderOut(nil)
                 }
                 .keyboardShortcut("w", modifiers: [.command])
             }
             CommandGroup(after: .textEditing) {
-                Button(store.l10n.tr("命令面板…", "Command Palette…")) {
-                    store.isCommandPalettePresented = true
+                Button(l10n.tr("命令面板…", "Command Palette…")) {
+                    store?.isCommandPalettePresented = true
                 }
                 .keyboardShortcut("k", modifiers: [.command])
+                .disabled(store == nil)
             }
-            CommandMenu(store.l10n.tr("导航", "Navigate")) {
-                Button(store.l10n.tr("来源", "Sources")) { store.navigateToTab(.sources) }
-                    .keyboardShortcut("1", modifiers: [.command])
-                Button(store.l10n.tr("任务", "Tasks")) { store.navigateToTab(.tasks) }
-                    .keyboardShortcut("2", modifiers: [.command])
-                Button(store.l10n.tr("体检", "Health")) { store.navigateToTab(.health) }
-                    .keyboardShortcut("3", modifiers: [.command])
-                Button(store.l10n.tr("命名规则", "Naming")) { store.navigateToTab(.naming) }
-                    .keyboardShortcut("4", modifiers: [.command])
-                Button(store.l10n.tr("设置", "Settings")) { store.navigateToTab(.settings) }
-                    .keyboardShortcut(",", modifiers: [.command])
+            CommandMenu(l10n.tr("导航", "Navigate")) {
+                Group {
+                    Button(l10n.tr("来源", "Sources")) { store?.navigateToTab(.sources) }
+                        .keyboardShortcut("1", modifiers: [.command])
+                    Button(l10n.tr("任务", "Tasks")) { store?.navigateToTab(.tasks) }
+                        .keyboardShortcut("2", modifiers: [.command])
+                    Button(l10n.tr("体检", "Health")) { store?.navigateToTab(.health) }
+                        .keyboardShortcut("3", modifiers: [.command])
+                    Button(l10n.tr("命名规则", "Naming")) { store?.navigateToTab(.naming) }
+                        .keyboardShortcut("4", modifiers: [.command])
+                    Button(l10n.tr("设置", "Settings")) { store?.navigateToTab(.settings) }
+                        .keyboardShortcut(",", modifiers: [.command])
+                }
+                .disabled(store == nil)
             }
         }
     }
