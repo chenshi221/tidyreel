@@ -871,22 +871,16 @@ struct ExecutorTests {
         _ = try await collectStream(makeExecutor(hCol).undo(batch: firstBatch(hCol), backend: fCol))
         #expect(await fCol.allFilePaths() == ["/d/x/a.mkv", "/d/x/b.mkv"])
 
-        // 2. Exponential backoff 1s/2s/4s on rateLimited, network, busy; gives up after 3 retries
+        // 2. A rename with an ambiguous response must never be replayed.
         let delays = LockedBox<[Int]>([])
         let fails = LockedBox(0)
         let fsRetry = MemoryStorageBackend(initialSizes: sampleTree())
         let hRetry = MemoryHistoryStore()
-        let beRetry = HookBackend(fsRetry) { m, _ in
-            if m == "rename" {
-                let n = fails.withValue { v -> Int in
-                    let cur = v
-                    v += 1
-                    return cur
-                }
-                if n < 3 {
-                    let code: StorageErrorCode = n == 0 ? .rateLimited : (n == 1 ? .network : .busy)
-                    throw StorageError(code, "transient")
-                }
+        let beRetry = HookBackend(fsRetry) { method, args in
+            if method == "rename" {
+                fails.withValue { $0 += 1 }
+                try await fsRetry.rename(args[0], newName: args[1])
+                throw StorageError(.network, "response lost after rename")
             }
         }
         _ = try await collectStream(
@@ -897,7 +891,8 @@ struct ExecutorTests {
                 backend: beRetry
             )
         )
-        #expect(delays.value == [1000, 2000, 4000])
+        #expect(delays.value.isEmpty)
+        #expect(fails.value == 1)
         #expect((await fsRetry.allFilePaths()).contains("/d/M2.mkv"))
 
         // Non-retryable error fails immediately without backoff

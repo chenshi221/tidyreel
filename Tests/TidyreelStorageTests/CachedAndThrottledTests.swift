@@ -473,3 +473,20 @@ struct CachedAndThrottledTests {
         #expect(box.delays == [800])
     }
 }
+
+@Test("Cancelling a waiting throttle slot never starts its mutation")
+func cancelThrottledMutation() async throws {
+    let (entered, signal) = AsyncStream<Void>.makeStream()
+    let inner = CountingStorageBackend(["/a": 1])
+    let backend = ThrottledBackend(testing: inner, minIntervalMs: { 1000 }, sleepMs: { _ in
+        signal.yield()
+        try await Task.sleep(for: .seconds(60))
+    }, nowMs: { 0 })
+    _ = try await backend.exists("/a")
+    let mutation = Task { try await backend.remove(dir: "/", names: ["a"]) }
+    for await _ in entered { break }
+    mutation.cancel()
+    await #expect(throws: CancellationError.self) { try await mutation.value }
+    #expect(await inner.removes.isEmpty)
+    signal.finish()
+}

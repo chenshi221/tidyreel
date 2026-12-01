@@ -85,6 +85,18 @@ public extension StorageHTTPTransport {
     }
 }
 
+extension StorageHTTPTransport {
+    func sendBackendRequest(_ request: URLRequest, followRedirects: Bool) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
+        guard ["GET", "HEAD", "PROPFIND"].contains(request.httpMethod ?? "GET") else {
+            return try await send(request, followRedirects: followRedirects)
+        }
+        return try await HTTPReadRetry.perform {
+            try await self.send(request, followRedirects: followRedirects)
+        }
+    }
+}
+
 // MARK: - URLSessionStorageTransport
 
 let maxUnrangedSkipBytes: Int64 = 512 * 1024
@@ -168,8 +180,7 @@ private final class SingleHopTaskHandler: NSObject, URLSessionDataDelegate, @unc
                     completionHandler(.cancel)
                     return
                 }
-                let needed = range.start + Int64(range.length)
-                maxBytesToCollect = needed > Int64(Int.max) ? Int.max : Int(needed)
+                maxBytesToCollect = Int(range.start) + min(range.length, Int.max - Int(range.start))
                 cancelAtExactCap = true
             } else if http.expectedContentLength > Int64(maxUnrangedBytes) {
                 exceededHardCap = true
@@ -297,6 +308,7 @@ public final class URLSessionStorageTransport: StorageHTTPTransport, @unchecked 
     }
 
     private func performSingleHop(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
         guard let url = request.url else {
             throw URLError(.badURL)
         }
@@ -315,8 +327,7 @@ public final class URLSessionStorageTransport: StorageHTTPTransport, @unchecked 
                 )
                 let task = session.dataTask(with: request)
                 task.delegate = delegate
-                taskBox.set(task: task, handler: delegate)
-                task.resume()
+                taskBox.start(task: task, handler: delegate)
             }
         } onCancel: {
             taskBox.cancel()
@@ -331,8 +342,7 @@ public final class URLSessionStorageTransport: StorageHTTPTransport, @unchecked 
         var currentRequest = request
         for hop in 0...Self.maxRedirects {
             let (data, response) = try await performSingleHop(currentRequest)
-            guard hop < Self.maxRedirects,
-                  Self.redirectStatusCodes.contains(response.statusCode),
+            guard Self.redirectStatusCodes.contains(response.statusCode),
                   let location = response.value(forHTTPHeaderField: "Location"),
                   let currentURL = currentRequest.url else {
                 return (data, response)
@@ -345,6 +355,7 @@ public final class URLSessionStorageTransport: StorageHTTPTransport, @unchecked 
             guard let nextRequest = Self.redirectRequest(currentRequest, to: nextURL, status: response.statusCode) else {
                 return (data, response)
             }
+            guard hop < Self.maxRedirects else { throw URLError(.httpTooManyRedirects) }
             currentRequest = nextRequest
         }
 
@@ -384,15 +395,17 @@ private final class UnsafeTaskBox: @unchecked Sendable {
     private var handler: SingleHopTaskHandler?
     private var cancelled = false
 
-    func set(task: URLSessionDataTask, handler: SingleHopTaskHandler) {
+    func start(task: URLSessionDataTask, handler: SingleHopTaskHandler) {
         lock.lock()
         let wasCancelled = cancelled
         self.task = task
         self.handler = handler
         lock.unlock()
         if wasCancelled {
-            task.cancel()
             handler.cancelExternally()
+            task.cancel()
+        } else {
+            task.resume()
         }
     }
 
@@ -402,7 +415,7 @@ private final class UnsafeTaskBox: @unchecked Sendable {
         let t = task
         let h = handler
         lock.unlock()
-        t?.cancel()
         h?.cancelExternally()
+        t?.cancel()
     }
 }

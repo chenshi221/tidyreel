@@ -2,6 +2,8 @@ import Foundation
 import TidyreelModels
 
 public actor WebDAVBackend: RangeReadableBackend {
+    public nonisolated var managesReadRetries: Bool { true }
+
     private static let propfindBody = Data(
         (
             #"<?xml version="1.0" encoding="utf-8"?>"#
@@ -79,56 +81,33 @@ public actor WebDAVBackend: RangeReadableBackend {
         return url
     }
 
-    private nonisolated static func relativePath(of resolvedURL: URL, baseSegments: [String]) -> String {
-        guard let comps = URLComponents(url: resolvedURL, resolvingAgainstBaseURL: true) else {
-            return "/"
+    private nonisolated static func decodedSegments(_ url: URL) -> [String] {
+        url.path(percentEncoded: true).split(separator: "/").map {
+            $0.removingPercentEncoding ?? String($0)
         }
-        let fullSegs = comps.percentEncodedPath
-            .split(separator: "/", omittingEmptySubsequences: true)
-            .map { seg -> String in
-                let s = String(seg)
-                return s.removingPercentEncoding ?? s
-            }
-        var matchesBase = fullSegs.count >= baseSegments.count
-        if matchesBase {
-            for i in 0..<baseSegments.count where fullSegs[i] != baseSegments[i] {
-                matchesBase = false
-                break
-            }
-        }
-        let relSegs = matchesBase ? Array(fullSegs.dropFirst(baseSegments.count)) : fullSegs
-        return relSegs.isEmpty ? "/" : "/" + relSegs.joined(separator: "/")
-    }
-
-    private func toRelativePath(_ resolvedURL: URL) -> String {
-        Self.relativePath(of: resolvedURL, baseSegments: baseSegments)
     }
 
     private nonisolated static func parseMultistatusEntries(
-        data: Data,
-        reqURL: URL,
-        selfPath: String,
-        baseSegments: [String]
+        data: Data, collection: URL, dir: String
     ) async throws -> [RemoteEntry] {
         let parsed = try WebDAVMultistatusParser.parse(data)
-
+        let parent = decodedSegments(collection)
         var out: [RemoteEntry] = []
         out.reserveCapacity(parsed.count)
         for item in parsed {
             guard let rawHref = item.href,
-                  let resolved = resolveValidURL(rawHref, relativeTo: reqURL, escapeHash: true) else {
-                continue
-            }
-            let path = Self.relativePath(of: resolved, baseSegments: baseSegments)
-            if path == selfPath {
-                continue
-            }
+                  let resolved = resolveValidURL(rawHref, relativeTo: collection, escapeHash: true),
+                  isSameOrigin(collection, resolved) else { continue }
+            let segments = decodedSegments(resolved)
+            guard segments.count == parent.count + 1, segments.starts(with: parent),
+                  let name = segments.last, (try? validateChildName(name)) != nil else { continue }
+            let path = posixJoin(dir, name)
             let size: Int64 = item.isCollection ? 0 : (Int64(item.contentLength ?? "") ?? 0)
             let modified = item.lastModified.flatMap(Self.parseHTTPDate)
             out.append(
                 RemoteEntry(
                     path: path,
-                    name: posixBasename(path),
+                    name: name,
                     isDir: item.isCollection,
                     size: max(0, size),
                     modified: modified,
@@ -181,7 +160,7 @@ public actor WebDAVBackend: RangeReadableBackend {
                 }
                 req.httpBody = body
 
-                let (data, http) = try await transport.send(req, followRedirects: false)
+                let (data, http) = try await transport.sendBackendRequest(req, followRedirects: false)
                 guard hop == 0,
                       Self.sendRedirectCodes.contains(http.statusCode),
                       let location = http.value(forHTTPHeaderField: "Location") else {
@@ -199,6 +178,7 @@ public actor WebDAVBackend: RangeReadableBackend {
         } catch let sErr as StorageError {
             throw sErr
         } catch {
+            try Task.checkCancellation()
             throw StorageError(.network, "WebDAV \(method) \(path) 失败：\(describeTransportError(error))")
         }
     }
@@ -221,14 +201,9 @@ public actor WebDAVBackend: RangeReadableBackend {
         if http.statusCode != 207 {
             throw fail(method: "PROPFIND", path: dir, status: http.statusCode)
         }
-        let reqURL = try buildURL(dir, dir: true)
-        let selfPath = toRelativePath(reqURL)
-        return try await Self.parseMultistatusEntries(
-            data: data,
-            reqURL: reqURL,
-            selfPath: selfPath,
-            baseSegments: baseSegments
-        )
+        let finalURL = try http.url ?? buildURL(dir, dir: true)
+        let collection = finalURL.hasDirectoryPath ? finalURL : finalURL.appendingPathComponent("", isDirectory: true)
+        return try await Self.parseMultistatusEntries(data: data, collection: collection, dir: dir)
     }
 
     public func exists(_ path: String) async throws -> Bool {
@@ -255,7 +230,7 @@ public actor WebDAVBackend: RangeReadableBackend {
                 if let authHeader, isSameOrigin(originURL, url) {
                     req.setValue(authHeader, forHTTPHeaderField: "Authorization")
                 }
-                let (data, http) = try await transport.send(req, followRedirects: false)
+                let (data, http) = try await transport.sendBackendRequest(req, followRedirects: false)
                 if hop < 5,
                    Self.getRedirectCodes.contains(http.statusCode),
                    let location = http.value(forHTTPHeaderField: "Location") {
@@ -274,6 +249,7 @@ public actor WebDAVBackend: RangeReadableBackend {
         } catch let sErr as StorageError {
             throw sErr
         } catch {
+            try Task.checkCancellation()
             throw StorageError(.network, "WebDAV 读取 \(path) 失败：\(describeTransportError(error))")
         }
     }
@@ -286,7 +262,7 @@ public actor WebDAVBackend: RangeReadableBackend {
         guard let originURL = baseURL else {
             throw StorageError(.network, "WebDAV 地址无效：\(rawEndpoint)")
         }
-        let rangeHeader = "bytes=\(start)-\(start + Int64(length) - 1)"
+        let rangeHeader = "bytes=\(start)-\(start + min(Int64(length - 1), Int64.max - start))"
         do {
             var hop = 0
             while true {
@@ -297,7 +273,7 @@ public actor WebDAVBackend: RangeReadableBackend {
                 }
                 req.setValue(rangeHeader, forHTTPHeaderField: "Range")
 
-                let (data, http) = try await transport.send(req, followRedirects: false)
+                let (data, http) = try await transport.sendBackendRequest(req, followRedirects: false)
                 if hop < 5,
                    Self.getRedirectCodes.contains(http.statusCode),
                    let location = http.value(forHTTPHeaderField: "Location") {
@@ -323,7 +299,7 @@ public actor WebDAVBackend: RangeReadableBackend {
                     if s >= data.count {
                         return Data()
                     }
-                    let e = min(data.count, s + length)
+                    let e = s + min(data.count - s, length)
                     return data.subdata(in: s..<e)
                 }
                 throw fail(method: "GET", path: path, status: status)
@@ -331,6 +307,7 @@ public actor WebDAVBackend: RangeReadableBackend {
         } catch let sErr as StorageError {
             throw sErr
         } catch {
+            try Task.checkCancellation()
             throw StorageError(.network, "WebDAV 分段读取 \(path) 失败：\(describeTransportError(error))")
         }
     }

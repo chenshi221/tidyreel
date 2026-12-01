@@ -48,10 +48,10 @@ public final class BangumiTitles: AltTitleSource, Sendable {
 
         private struct InFlightEntry: Sendable {
             let token: UInt64
-            let task: Task<[String], Never>
+            let task: SharedRead<[String]>
         }
 
-        private let transport: any HTTPTransport
+        private var connection: MetadataConnection
         private let cacheStore: (any TmdbResponseCache)?
         private let minInterval: TimeInterval
         private let userAgent: String
@@ -69,13 +69,13 @@ public final class BangumiTitles: AltTitleSource, Sendable {
         private var simulatedTime: Date = .distantPast
 
         init(
-            transport: any HTTPTransport,
+            transport: (any HTTPTransport)?,
             cache: (any TmdbResponseCache)?,
             minIntervalMs: Int,
             userAgent: String,
             sleeper: @escaping @Sendable (TimeInterval) async throws -> Void
         ) {
-            self.transport = transport
+            self.connection = MetadataConnection(transport)
             self.cacheStore = cache
             self.minInterval = max(0, Double(minIntervalMs) / 1000.0)
             self.userAgent = userAgent
@@ -87,6 +87,7 @@ public final class BangumiTitles: AltTitleSource, Sendable {
         }
 
         func close() {
+            connection.close()
             let active = Array(inFlight.values)
             inFlight.removeAll()
             memoryCache.removeAll()
@@ -97,7 +98,7 @@ public final class BangumiTitles: AltTitleSource, Sendable {
 
         func altTitles(_ query: String) async -> [String] {
             let normalized = collapseBangumiWhitespace(query.trimmingCharacters(in: .whitespacesAndNewlines))
-            if normalized.isEmpty { return [] }
+            if normalized.isEmpty || Task.isCancelled { return [] }
             let key = normalized.lowercased()
             if let hit = memoryCache.get(key) {
                 if currentTime() < hit.expiresAt {
@@ -106,29 +107,30 @@ public final class BangumiTitles: AltTitleSource, Sendable {
                 memoryCache.remove(key)
             }
 
-            if let existing = inFlight[key] {
-                return await existing.task.value
+            if let existing = inFlight[key], !existing.task.isCancelled {
+                return (try? await existing.task.value()) ?? []
             }
 
             tokenCounter &+= 1
             let token = tokenCounter
             let persistentKey = Self.cacheKeyPrefix + key
-            let task = Task<[String], Never> {
+            let task = SharedRead<[String]>(on: self) { engine in
                 defer {
-                    self.removeInFlight(key: key, token: token)
+                    engine.removeInFlight(key: key, token: token)
                 }
-                if let store = self.cacheStore,
+                if let store = engine.cacheStore,
                    let storedRaw = await store.get(persistentKey),
-                   let decoded = AltTitleCacheCodec.decode(storedRaw, now: self.currentTime()) {
-                    self.memoryCache.put(key, CachedTitles(titles: decoded.titles, expiresAt: decoded.expiresAt))
+                   let decoded = AltTitleCacheCodec.decode(storedRaw, now: engine.currentTime()) {
+                    try Task.checkCancellation()
+                    engine.memoryCache.put(key, CachedTitles(titles: decoded.titles, expiresAt: decoded.expiresAt))
                     return decoded.titles
                 }
-                let (titles, shouldCache) = await self.fetch(normalized)
-                if shouldCache {
-                    let now = self.currentTime()
+                let (titles, shouldCache) = await engine.fetch(normalized)
+                if shouldCache && !Task.isCancelled {
+                    let now = engine.currentTime()
                     let expiresAt = now.addingTimeInterval(AltTitleCacheCodec.ttl(for: titles))
-                    self.memoryCache.put(key, CachedTitles(titles: titles, expiresAt: expiresAt))
-                    if let store = self.cacheStore,
+                    engine.memoryCache.put(key, CachedTitles(titles: titles, expiresAt: expiresAt))
+                    if let store = engine.cacheStore,
                        let encoded = AltTitleCacheCodec.encode(titles: titles, at: now) {
                         await store.put(persistentKey, json: encoded)
                     }
@@ -136,7 +138,7 @@ public final class BangumiTitles: AltTitleSource, Sendable {
                 return titles
             }
             inFlight[key] = InFlightEntry(token: token, task: task)
-            return await task.value
+            return (try? await task.value()) ?? []
         }
 
         private func removeInFlight(key: String, token: UInt64) {
@@ -155,6 +157,17 @@ public final class BangumiTitles: AltTitleSource, Sendable {
             try await sleeper(seconds)
             if target > simulatedTime {
                 simulatedTime = target
+            }
+        }
+
+        private func sendTitleRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            try await HTTPReadRetry.perform(maxRetries: 1, onRateLimit: { delay in
+                let until = self.currentTime().addingTimeInterval(delay)
+                self.blockedUntil = max(self.blockedUntil, until)
+                self.nextSlot = max(self.nextSlot, until)
+            }, sleep: { try await self.sleep($0) }) {
+                try await self.waitSlot()
+                return try await self.connection.transport.send(request)
             }
         }
 
@@ -184,7 +197,6 @@ public final class BangumiTitles: AltTitleSource, Sendable {
 
         private func fetch(_ query: String) async -> (titles: [String], shouldCache: Bool) {
             do {
-                try await waitSlot()
                 let encoded = MetadataURLHelpers.encodeURIComponent(query)
                 guard let url = MetadataURLHelpers.buildURL(
                     baseUrl: "https://api.bgm.tv",
@@ -204,20 +216,11 @@ public final class BangumiTitles: AltTitleSource, Sendable {
                 request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
                 request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-                let (data, response) = try await transport.send(request)
+                let (data, response) = try await sendTitleRequest(request)
                 let code = response.statusCode
                 if code == 404 {
                     // Bangumi returns 404 when a query has no matching subjects: keep in negative cache.
                     return ([], true)
-                }
-                if code == 429 {
-                    let ra = response.value(forHTTPHeaderField: "Retry-After")
-                        .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                    let delay = TimeInterval(min(30, max(1, ra ?? 2)))
-                    let until = currentTime().addingTimeInterval(delay)
-                    if until > blockedUntil { blockedUntil = until }
-                    if until > nextSlot { nextSlot = until }
-                    return ([], false)
                 }
                 if code != 200 {
                     return ([], false)
@@ -245,7 +248,7 @@ public final class BangumiTitles: AltTitleSource, Sendable {
     ) {
         self.userAgent = userAgent
         self.engine = Engine(
-            transport: transport ?? URLSessionHTTPTransport(),
+            transport: transport,
             cache: cache,
             minIntervalMs: minIntervalMs,
             userAgent: userAgent,

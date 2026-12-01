@@ -1331,3 +1331,20 @@ struct MediaProbeTests {
         }
     }
 }
+
+@Test("Sliding probe windows reuse both forward and backward overlaps")
+func overlappingProbeWindows() async throws {
+    let bytes = Data(0..<64)
+    let backend = SparseRangeBackend(virtualSize: 64, segments: [0: bytes])
+    var reader = ProbeRangeReader(backend: backend, path: "/media", maxBytes: 32)
+    let first = await reader.window(offset: 8, minLength: 1, preferredLength: 16)
+    #expect(first == bytes[8..<24])
+    _ = await reader.window(offset: 9, minLength: 3)
+    #expect(await backend.readCalls == 1)
+    let earlier = await reader.window(offset: 4, minLength: 12, preferredLength: 20)
+    #expect(earlier == bytes[4..<24])
+    let later = await reader.window(offset: 20, minLength: 8, preferredLength: 12)
+    #expect(later == bytes[20..<32])
+    #expect(await backend.readCalls == 3)
+    #expect(await backend.totalBytesRead == 28)
+}

@@ -6,7 +6,7 @@ import TidyreelModels
 public actor TmdbClient {
     private struct InFlightEntry: Sendable {
         let token: UInt64
-        let task: Task<[String: JSONValue], Error>
+        let task: SharedRead<[String: JSONValue]>
     }
 
     private enum MemoryCacheValue: Sendable {
@@ -23,7 +23,7 @@ public actor TmdbClient {
         }
     }
 
-    private let transport: any HTTPTransport
+    private var connection: MetadataConnection
     private let cacheNamespace: String
     private let baseUrl: String
     private let apiKey: String
@@ -75,7 +75,7 @@ public actor TmdbClient {
         self.baseUrl = trimmedBase
         self.apiKey = trimmedKey
         self.isBearer = trimmedKey.hasPrefix("eyJ") || trimmedKey.count > 40
-        self.transport = transport ?? URLSessionHTTPTransport()
+        self.connection = MetadataConnection(transport)
         self.cacheStore = cache
         self.minInterval = max(0, Double(minIntervalMs) / 1000.0)
         self.networkRetryBaseDelay = max(0, networkRetryBaseDelay)
@@ -99,6 +99,7 @@ public actor TmdbClient {
     }
 
     public func close() async {
+        connection.close()
         let active = Array(inFlight.values)
         inFlight.removeAll()
         clearMemoryCache()
@@ -110,6 +111,7 @@ public actor TmdbClient {
     /// GET `path` with `query`; identical calls are served from memory, then `cacheStore`.
     /// `path` should have any dynamic path segments already percent-encoded.
     public func get(_ path: String, query: [String: String] = [:]) async throws -> [String: JSONValue] {
+        try Task.checkCancellation()
         let key = makeCacheKey(path: path, query: query)
         if let hit = memoryCache.get(key) {
             switch hit {
@@ -126,20 +128,20 @@ public actor TmdbClient {
             }
         }
 
-        if let existing = inFlight[key] {
-            return try await existing.task.value
+        if let existing = inFlight[key], !existing.task.isCancelled {
+            return try await existing.task.value()
         }
 
         tokenCounter &+= 1
         let token = tokenCounter
-        let task = Task<[String: JSONValue], Error> {
+        let task = SharedRead<[String: JSONValue]>(on: self) { engine in
             defer {
-                self.removeInFlight(key: key, token: token)
+                engine.removeInFlight(key: key, token: token)
             }
-            return try await self.resolveMiss(key: key, path: path, query: query)
+            return try await engine.resolveMiss(key: key, path: path, query: query)
         }
         inFlight[key] = InFlightEntry(token: token, task: task)
-        return try await task.value
+        return try await task.value()
     }
 
     private func resolveMiss(
@@ -149,6 +151,7 @@ public actor TmdbClient {
     ) async throws -> [String: JSONValue] {
         if let store = cacheStore, let storedRaw = await store.get(key) {
             if let parsed = await Self.parseObjectOffActor(from: storedRaw) {
+                try Task.checkCancellation()
                 if let neg = Self.parseNegative404Sentinel(parsed, now: currentTime()) {
                     if !neg.expired {
                         putMemoryCache(key, .negative404(expiresAt: neg.expiresAt, message: neg.message))
@@ -163,12 +166,14 @@ public actor TmdbClient {
 
         do {
             let (parsed, rawData) = try await fetch(path: path, query: query)
+            try Task.checkCancellation()
             putMemoryCache(key, .positive(rawData))
             if let store = cacheStore, let rawJson = String(data: rawData, encoding: .utf8) {
                 await store.put(key, json: rawJson)
             }
             return parsed
         } catch let err as TmdbError where err.statusCode == 404 {
+            try Task.checkCancellation()
             let now = currentTime()
             let expiresAt = now.addingTimeInterval(Self.negative404TTL)
             putMemoryCache(key, .negative404(expiresAt: expiresAt, message: err.message))
@@ -301,7 +306,7 @@ public actor TmdbClient {
                     return TimeInterval(min(30, max(1, secs)))
                 }
                 if let until = parseHTTPDate(trimmed) {
-                    let diff = Int(until.timeIntervalSinceNow.rounded(.towardZero))
+                    let diff = Int(until.timeIntervalSinceNow.rounded(.up))
                     return TimeInterval(min(30, max(1, diff)))
                 }
             }
@@ -424,12 +429,10 @@ public actor TmdbClient {
             let data: Data
             let response: HTTPURLResponse
             do {
-                (data, response) = try await transport.send(request)
+                (data, response) = try await connection.transport.send(request)
             } catch {
-                let isCancel = (error is CancellationError) || ((error as? URLError)?.code == .cancelled)
-                let isBadCert = (error as? URLError).map(Self.isCertificateError) ?? false
-                if !isCancel && !isBadCert && attempt < Self.maxRetries {
-                    let delay = networkRetryBaseDelay * Double(1 << attempt)
+                if HTTPReadRetry.transient(error) && attempt < Self.maxRetries {
+                    let delay = min(30, networkRetryBaseDelay * Double(1 << attempt)) * Double.random(in: 0.5...1)
                     try await sleepOrCancel(delay)
                     attempt += 1
                     continue
@@ -439,20 +442,21 @@ public actor TmdbClient {
 
             let code = response.statusCode
             let retryAfterHeader = response.value(forHTTPHeaderField: "Retry-After")
-            let retryable = (code == 429 || code >= 500)
+            let retryable = HTTPReadRetry.retryable(status: code)
 
             if code == 429 {
                 let delay = Self.parseRetryAfter(retryAfterHeader, attempt: attempt)
                 let until = currentTime().addingTimeInterval(delay)
                 if until > blockedUntil { blockedUntil = until }
                 if until > nextSlot { nextSlot = until }
-                if attempt < Self.maxRetries {
+                if attempt < Self.maxRetries, (HTTPReadRetry.serverDelay(retryAfterHeader) ?? delay) <= 30 {
                     try await sleepOrCancel(delay)
                     attempt += 1
                     continue
                 }
             } else if retryable && attempt < Self.maxRetries {
-                let delay = Self.parseRetryAfter(retryAfterHeader, attempt: attempt)
+                let delay = HTTPReadRetry.serverDelay(retryAfterHeader) ?? HTTPReadRetry.backoff(attempt: attempt)
+                guard delay <= 30 else { throw TmdbError(statusCode: code, message: "TMDB 请求失败（HTTP \(code)）") }
                 try await sleepOrCancel(delay)
                 attempt += 1
                 continue

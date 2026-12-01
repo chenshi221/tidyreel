@@ -17,6 +17,8 @@ public final class URLSessionHTTPTransport: HTTPTransport, Sendable {
             self.ownsSession = false
         } else {
             let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 20
+            cfg.timeoutIntervalForResource = 60
             cfg.urlCache = nil
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
             self.session = URLSession(configuration: cfg)
@@ -37,6 +39,26 @@ public final class URLSessionHTTPTransport: HTTPTransport, Sendable {
         }
         return (data, httpResponse)
     }
+}
+
+/// Drop owned sessions on close while allowing a subsequent lookup to reopen the client.
+struct MetadataConnection: Sendable {
+    private let injected: (any HTTPTransport)?
+    private var owned: URLSessionHTTPTransport?
+
+    init(_ injected: (any HTTPTransport)?) { self.injected = injected }
+
+    var transport: any HTTPTransport {
+        mutating get {
+            if let injected { return injected }
+            if let owned { return owned }
+            let created = URLSessionHTTPTransport()
+            owned = created
+            return created
+        }
+    }
+
+    mutating func close() { owned = nil }
 }
 
 // MARK: - Sendable JSON Representation

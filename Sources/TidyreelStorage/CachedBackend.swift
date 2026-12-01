@@ -2,6 +2,8 @@ import Foundation
 import TidyreelModels
 
 public actor CachedBackend: RangeReadableBackend {
+    public nonisolated var managesReadRetries: Bool { inner.managesReadRetries }
+
     public nonisolated let inner: any StorageBackend
     public let ttl: TimeInterval
     public let maxEntries: Int

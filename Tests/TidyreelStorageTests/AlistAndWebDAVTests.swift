@@ -71,12 +71,14 @@ struct AlistAndWebDAVTests {
         let cases: [((Int, String), StorageErrorCode)] = [
             ((403, "permission denied"), .unauthorized),
             ((404, "x"), .notFound),
-            ((429, "x"), .rateLimited),
-            ((503, "x"), .network),
             ((500, "failed get: object not found"), .notFound),
             ((500, #"rename D:\bit\d: Access is denied."#), .busy),
             ((500, "storage is busy"), .other),
         ]
+        for transient in [429, 503] {
+            mock.failNext = (transient, "temporary")
+            #expect(try await !be.list("/").isEmpty)
+        }
         for (failSpec, expectedCode) in cases {
             mock.failNext = failSpec
             await expectStorageError(expectedCode) {
@@ -677,4 +679,88 @@ struct AlistAndWebDAVTests {
         #expect(WebDAVBackend.parseHTTPDate("") == nil)
         #expect(WebDAVBackend.parseHTTPDate("not-a-date") == nil)
     }
+}
+
+extension AlistAndWebDAVTests {
+    @Test("Simultaneous requests with expired credentials share one Alist login")
+    func concurrentExpiredTokens() async throws {
+        actor ExpiryBarrier {
+            var arrivals: [CheckedContinuation<Void, Never>] = []
+            func arrive() async {
+                await withCheckedContinuation { continuation in
+                    arrivals.append(continuation)
+                    if arrivals.count == 10 {
+                        for arrival in arrivals { arrival.resume() }
+                        arrivals.removeAll()
+                    }
+                }
+            }
+        }
+        let mock = MockAlistTransport(files: ["/file": 1])
+        let barrier = ExpiryBarrier()
+        let transport = ClosureHTTPTransport { request, redirects in
+            if request.value(forHTTPHeaderField: "Authorization") == "stale" {
+                await barrier.arrive()
+            }
+            return try await mock.send(request, followRedirects: redirects)
+        }
+        let backend = AlistBackend(config: alistCfg(), credentials: Credentials(password: "pw", token: "stale"), transport: transport)
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            for _ in 0..<10 { group.addTask { try await backend.exists("/file") } }
+            for try await exists in group { #expect(exists) }
+        }
+        #expect(mock.logins == 1)
+    }
+
+    @Test("Read retry budgets include lost connections and HTTP errors while mutations run once")
+    func retryClassification() async throws {
+        actor Script {
+            var attempts = 0
+            func next(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
+                attempts += 1
+                if attempts == 1 { throw URLError(.networkConnectionLost) }
+                return (Data(), makeHTTPResponse(url: request.url!, status: attempts == 2 ? 503 : 200, headers: ["Retry-After": "0"]))
+            }
+        }
+        for method in ["GET", "HEAD", "PROPFIND", "PUT", "MOVE", "DELETE", "POST"] {
+            let script = Script()
+            let transport = ClosureHTTPTransport { request, _ in try await script.next(request) }
+            var request = URLRequest(url: URL(string: "https://dav.invalid/file")!)
+            request.httpMethod = method
+            if ["GET", "HEAD", "PROPFIND"].contains(method) {
+                let (_, response) = try await transport.sendBackendRequest(request, followRedirects: false)
+                #expect(response.statusCode == 200)
+                #expect(await script.attempts == 3)
+            } else {
+                await #expect(throws: URLError(.networkConnectionLost)) {
+                    try await transport.sendBackendRequest(request, followRedirects: false)
+                }
+                #expect(await script.attempts == 1)
+            }
+        }
+    }
+}
+
+@Test("Depth-one listings resolve children against the redirected collection")
+func redirectedCollectionChildren() async throws {
+    let hrefs = ["ok.mkv", "/canonical/absolute.mkv", "/canonical/sub/grandchild", "/outside",
+                 "https://other.invalid/canonical/remote.mkv", "not%2Fa-child"]
+    let xml = "<multistatus>" + hrefs.map {
+        "<response><href>\($0)</href><propstat><prop/><status>HTTP/1.1 200 OK</status></propstat></response>"
+    }.joined() + "</multistatus>"
+    let transport = ClosureHTTPTransport { request, _ in
+        let url = request.url!
+        if url.path == "/dav/sub" {
+            return (Data(), makeHTTPResponse(url: url, status: 307, headers: ["Location": "/canonical/"]))
+        }
+        return (Data(xml.utf8), makeHTTPResponse(url: url, status: 207))
+    }
+    let backend = WebDAVBackend(config: webdavCfg(), credentials: Credentials(password: "pw"), transport: transport)
+    #expect(try await backend.list("/sub").map(\.path) == ["/sub/ok.mkv", "/sub/absolute.mkv"])
+}
+
+@Test("Range parsing is bounded at both Int64 limits")
+func rangeHeaderLimits() {
+    #expect(parseRangeHeader("bytes=0-\(Int64.max)")?.length == Int.max)
+    #expect(parseRangeHeader("bytes=\(Int64.max)-\(Int64.max)")?.length == 1)
 }

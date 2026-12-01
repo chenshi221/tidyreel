@@ -134,10 +134,8 @@ struct BangumiTests {
 
         #expect(await bgm.altTitles("RateLimited").isEmpty)
         #expect(await bgm.altTitles("ServerDown").isEmpty)
-        #expect(await bgm.altTitles("TimedOut").isEmpty)
-        #expect(await bgm.altTitles("Malformed200").isEmpty)
         let sleeps = await sleeper.recorded()
-        #expect(sleeps.count == 1)
+        #expect(sleeps.count == 2)
         #expect(sleeps[0] >= 0.85 && sleeps[0] <= 1.05)
         // Evicted entries succeed on retry
         #expect(await bgm.altTitles("TimedOut") == ["银魂", "銀魂"])
@@ -173,8 +171,7 @@ struct BangumiTests {
 
         let sleeper = RecordingSleeper()
         let bgm = BangumiTitles(transport: transport, minIntervalMs: 0, sleeper: sleeper.sleep)
-        #expect(await bgm.altTitles("银魂").isEmpty)
-        #expect(await sleeper.recorded().isEmpty)
+        #expect(await bgm.altTitles("银魂") == ["銀魂"])
         #expect(await bgm.altTitles("银魂") == ["銀魂"])
         #expect(await calls.total() == 2)
         let sleeps = await sleeper.recorded()

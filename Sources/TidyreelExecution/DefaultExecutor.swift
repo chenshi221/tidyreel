@@ -357,15 +357,16 @@ public final class DefaultExecutor: Executor, Sendable {
         }
         var attempt = 0
         while true {
+            try Task.checkCancellation()
             do {
                 return try await fetchUrl(url)
             } catch let e as StorageError {
                 let retryable = e.code == .network || e.code == .rateLimited || e.code == .busy
-                if !retryable || attempt >= backoffMs.count { throw e }
+                if e.retryExhausted || !retryable || attempt >= backoffMs.count { throw e }
                 await sleepMs(backoffMs[attempt])
                 attempt += 1
             } catch let e as URLError {
-                if attempt >= backoffMs.count {
+                if !HTTPReadRetry.transient(e) || attempt >= backoffMs.count {
                     throw StorageError(.network, "下载 \(url.absoluteString)：\(e.localizedDescription)")
                 }
                 await sleepMs(backoffMs[attempt])
