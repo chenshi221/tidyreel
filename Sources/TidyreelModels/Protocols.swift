@@ -29,6 +29,8 @@ public protocol StorageBackend: Sendable {
     func close() async
     /// True when the backend implements a native multi-item server RPC for `renameMany`/`move` (e.g. Alist).
     var supportsServerBatching: Bool { get }
+    /// The backend bounds its own retry attempts for network reads.
+    var managesReadRetries: Bool { get }
     /// True when `atomicRelocate(from:to:)` performs a single-step cross-directory rename+move without overwriting `to`.
     var supportsAtomicRelocate: Bool { get }
     /// Moves and/or renames `src` directly to `dst` in one backend operation when `supportsAtomicRelocate` is true.
@@ -47,6 +49,7 @@ public extension StorageBackend {
     }
 
     var supportsServerBatching: Bool { false }
+    var managesReadRetries: Bool { false }
     var supportsAtomicRelocate: Bool { false }
 
     func atomicRelocate(from src: String, to dst: String) async throws {

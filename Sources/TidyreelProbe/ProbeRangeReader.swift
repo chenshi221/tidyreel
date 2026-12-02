@@ -41,7 +41,7 @@ public struct ProbeRangeReader: Sendable {
     /// Raw range read capped by `remaining` budget and optional `fileSize`.
     public mutating func readRaw(start: Int64, length: Int) async -> Data? {
         let rem = remaining
-        guard start >= 0, length > 0, rem > 0 else { return nil }
+        guard !Task.isCancelled, start >= 0, length > 0, rem > 0 else { return nil }
         if let fileSize, start >= fileSize {
             return Data()
         }
@@ -99,7 +99,7 @@ public struct ProbeRangeReader: Sendable {
         minLength: Int,
         preferredLength: Int = 64 * 1024
     ) async -> Data? {
-        guard offset >= 0, minLength > 0 else { return nil }
+        guard !Task.isCancelled, offset >= 0, minLength > 0 else { return nil }
         if let fileSize, offset >= fileSize { return nil }
 
         let bufLen64 = Int64(buf.count)
@@ -135,6 +135,17 @@ public struct ProbeRangeReader: Sendable {
             bufStart = offset
             buf = combined
             return combined
+        }
+
+        // Backward overlap: fill the gap before the cached suffix in one request.
+        if offset < bufStart, bufStart - offset < Int64(minLength),
+           bufEnd - offset >= Int64(minLength) {
+            let gap = Int(bufStart - offset)
+            guard var prefix = await readRaw(start: offset, length: gap) else { return nil }
+            if prefix.count == gap { prefix.append(buf) }
+            bufStart = offset
+            buf = prefix
+            return prefix
         }
 
         // Disjoint jump: fetch fresh window at `offset`.

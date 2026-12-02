@@ -67,8 +67,7 @@ public final class SQLiteTaskStore: TaskStore, Sendable {
     ) async throws {
         try await db.withConnection { conn in
             let payload: (scanBlob: Data, decisionsData: Data, unassignedDeletesData: Data?, cardMetaData: Data) = try autoreleasepool {
-                let scanJson = try TidyreelCodecs.scanToJson(scan)
-                let scanBlob = Self.compressScanData(Data(scanJson.utf8))
+                let scanBlob = try Self.compressScanData(TidyreelCodecs.scanToData(scan))
                 let decisionsJson = try TidyreelCodecs.decisionsToJson(decisions)
                 let decisionsData = Data(decisionsJson.utf8)
                 let unassignedDeletesData: Data?
@@ -336,13 +335,12 @@ public final class SQLiteTaskStore: TaskStore, Sendable {
                     reviewStmt.reset()
                     continue
                 }
-                let rawDecisions = reviewStmt.columnOptionalText(1)
+                let rawDecisions = reviewStmt.columnOptionalTextData(1)
                 reviewStmt.reset()
 
                 let fallback: (meta: TaskCardMeta, encoded: Data?)? = autoreleasepool {
-                    guard let scan = Self.decodeScanBlob(rawBlob) else { return nil }
-                    let decisions = Self.decodeDecisions(rawDecisions)
-                    let meta = TaskCardMeta.from(scan: scan, decisions: decisions)
+                    guard let bytes = Self.decompressScanData(rawBlob),
+                          let meta = LegacyCardProjection.read(scan: bytes, decisions: rawDecisions) else { return nil }
                     let encoded = try? Self.encodeCardMeta(meta)
                     return (meta, encoded)
                 }
@@ -372,10 +370,7 @@ public final class SQLiteTaskStore: TaskStore, Sendable {
               let compressed = runZlib(raw, operation: COMPRESSION_STREAM_ENCODE) else {
             return raw
         }
-        var out = Data(capacity: compressedMagic.count + compressed.count)
-        out.append(contentsOf: compressedMagic)
-        out.append(compressed)
-        return out
+        return compressed
     }
 
     static func decompressScanData(_ blob: Data) -> Data? {
@@ -401,11 +396,11 @@ public final class SQLiteTaskStore: TaskStore, Sendable {
         let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
         defer { dstBuffer.deallocate() }
 
-        var output = Data()
+        var output = operation == COMPRESSION_STREAM_ENCODE ? Data(compressedMagic) : Data()
         if operation == COMPRESSION_STREAM_ENCODE {
             output.reserveCapacity(max(256, input.count / 4))
         } else {
-            output.reserveCapacity(max(1024, input.count * 4))
+            output.reserveCapacity(min(input.count, 1024 * 1024))
         }
 
         let flags = Int32(COMPRESSION_STREAM_FINALIZE.rawValue)
@@ -477,8 +472,7 @@ public final class SQLiteTaskStore: TaskStore, Sendable {
         guard let rawJsonData = decompressScanData(blob), !rawJsonData.isEmpty else {
             return nil
         }
-        let text = String(decoding: rawJsonData, as: UTF8.self)
-        return try? TidyreelCodecs.scanFromJson(text)
+        return try? TidyreelCodecs.scanFromData(rawJsonData)
     }
 
     private static func decodeSummaryColumns(stmt: SQLiteStatement) -> TaskSummary? {

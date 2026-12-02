@@ -1,8 +1,8 @@
 import Dispatch
 import Foundation
 import Observation
+import TidyreelDemoSupport
 import TidyreelExecution
-import TidyreelFakes
 import TidyreelMetadata
 import TidyreelModels
 import TidyreelParser
@@ -245,7 +245,7 @@ public final class EngineRuntimeConfigBox: @unchecked Sendable {
         return provider
     }
 
-    func clearMetadataAndBackendCaches() async {
+    func clearMetadataAndBackendCaches(preservingRequests: Bool = false) async {
         let (provider, backends): (TmdbProvider?, [CachedBackend]) = lock.withLock {
             (_tmdbKeyCache?.provider, Array(_backendPool.values))
         }
@@ -253,7 +253,7 @@ public final class EngineRuntimeConfigBox: @unchecked Sendable {
             await provider.clearMemoryCache()
         }
         for backend in backends {
-            await backend.clear()
+            if preservingRequests { await backend.releaseMemory() } else { await backend.clear() }
         }
     }
 }
@@ -287,30 +287,34 @@ private final class DynamicMetadataProxy: MetadataProvider, ExternalIdLookup, Se
     }
 }
 
-private final class DynamicAltTitleProxy: AltTitleSource, Sendable {
-    private let bangumi: BangumiTitles
-    private let anilist: AniListTitles
+private actor DynamicAltTitleProxy: AltTitleSource {
+    private let cache: (any TmdbResponseCache)?
+    private var bangumi: BangumiTitles?
+    private var anilist: AniListTitles?
     private let enableBangumi: @Sendable () -> Bool
 
     init(
         cache: (any TmdbResponseCache)? = nil,
         enableBangumi: @escaping @Sendable () -> Bool
     ) {
-        self.bangumi = BangumiTitles(cache: cache)
-        self.anilist = AniListTitles(cache: cache)
+        self.cache = cache
         self.enableBangumi = enableBangumi
     }
 
     func altTitles(_ query: String) async -> [String] {
+        let anilist = self.anilist ?? AniListTitles(cache: cache)
+        self.anilist = anilist
         if enableBangumi() {
+            let bangumi = self.bangumi ?? BangumiTitles(cache: cache)
+            self.bangumi = bangumi
             return await CompositeAltTitleSource([bangumi, anilist]).altTitles(query)
         }
         return await anilist.altTitles(query)
     }
 
     func clearCache() async {
-        await bangumi.clearCache()
-        await anilist.clearCache()
+        await bangumi?.clearCache()
+        await anilist?.clearCache()
     }
 }
 
@@ -362,6 +366,46 @@ private final class WeakAppStoreBox {
     weak var store: AppStore?
 }
 
+private struct StartupPreferences: Sendable {
+    let settings: AppSettings
+    let connections: [ConnectionConfig]
+    let naming: NamingProfile
+    let rules: TitleRules
+
+    init(prefs: JsonPrefsStore, secrets: FileSecretStore, isDemoMode: Bool) {
+        let defaultLang = AppL10n.defaultTmdbLanguage()
+        let savedKey = secrets.readTmdbApiKey() ?? ""
+        settings = prefs.loadSettings(tmdbApiKey: savedKey, defaultTmdbLang: defaultLang)
+        if isDemoMode {
+            let savedConns = prefs.loadConnections()
+            connections = savedConns.isEmpty ? [
+                ConnectionConfig(
+                    id: "demo-alist",
+                    name: "演示 Alist",
+                    type: .alist,
+                    endpoint: "http://nas.local:5244",
+                    username: "admin",
+                    libraryRoot: "/影视库",
+                    favorites: ["/下载/完成"]
+                ),
+                ConnectionConfig(
+                    id: "demo-local",
+                    name: "演示本地",
+                    type: .local,
+                    endpoint: "/Users/me/Downloads"
+                ),
+            ] : savedConns
+        } else {
+            connections = prefs.loadConnections()
+        }
+        let defaultNaming = AppL10n.resolve(choice: settings.appLanguage).isEn
+            ? AppL10n.localizedPlayerPreset(.vidhub, isEn: true)
+            : NamingProfile.vidhub
+        naming = prefs.loadNamingProfile(default: defaultNaming)
+        rules = prefs.loadTitleRules()
+    }
+}
+
 /// Central `@Observable @MainActor` coordinator for the pure-Swift macOS Tidyreel app.
 /// Uses fine-grained `@Observable` property tracking so views only re-render on fields they read.
 @Observable
@@ -376,7 +420,7 @@ public final class AppStore {
     public var taskDetailOpenedFromSources: Bool = false
     public var openConnectionId: ConnectionId? = nil {
         didSet {
-            if let old = oldValue, old != openConnectionId, let scanner = sizeScanners[old] {
+            if let old = oldValue, old != openConnectionId, let scanner = sizeScanners.removeValue(forKey: old) {
                 Task {
                     await scanner.cancel()
                     await scanner.releaseMemoryCache()
@@ -428,24 +472,28 @@ public final class AppStore {
     private let demoBackend: (any StorageBackend)?
     private let clearArtworkCache: (@Sendable () async -> Void)?
     private var sizeScanners: [ConnectionId: SizeScannerActor] = [:]
-    private var watchTasksHandle: Task<Void, Never>?
+    private let pressure = MemoryPressureMonitor()
+    @ObservationIgnored private var watchTasksHandle: Task<Void, Never>?
     private var previousTaskStages: [TaskId: TaskStage] = [:]
-    private var loadingCardMetaIds: Set<TaskId> = []
+    @ObservationIgnored private var cardMetaRequests: [TaskId: UUID] = [:]
+    @ObservationIgnored private var cardOrder = LRUCache<TaskId, Bool>(capacity: 128)
+    @ObservationIgnored private var pingRequests: [ConnectionId: UUID] = [:]
     private var isShutDown: Bool = false
 
     public var l10n: AppL10n {
         AppL10n.resolve(choice: settings.appLanguage)
     }
 
-    public static func openLive(
+    public nonisolated static func openLive(
+        supportDirectory: URL? = nil,
         builtInTmdbToken: String = "",
         fetchArtworkBytes: (@Sendable (URL) async -> Data?)? = nil,
         clearArtworkCache: (@Sendable () async -> Void)? = nil
-    ) throws -> AppStore {
-        let supportDir = try AppSupportPaths.directoryURL(createIfMissing: true)
-        let dbURL = try AppSupportPaths.databaseURL(in: supportDir, createDirectory: true)
-        let prefsURL = try AppSupportPaths.prefsURL(in: supportDir, createDirectory: true)
-        let secretsURL = try AppSupportPaths.secretsURL(in: supportDir, createDirectory: true)
+    ) async throws -> AppStore {
+        let supportDir = try supportDirectory ?? AppSupportPaths.directoryURL()
+        let dbURL = try AppSupportPaths.databaseURL(in: supportDir)
+        let prefsURL = try AppSupportPaths.prefsURL(in: supportDir)
+        let secretsURL = try AppSupportPaths.secretsURL(in: supportDir)
         let legacyTmdbURL = try AppSupportPaths.legacyTmdbCacheURL(in: supportDir)
 
         let db = try SQLiteDatabase(url: dbURL)
@@ -459,7 +507,9 @@ public final class AppStore {
             await tmdbCache.importLegacyJsonFileIfNeeded(at: legacyTmdbURL)
         }
 
-        return AppStore(
+        let preferences = StartupPreferences(prefs: prefs, secrets: secrets, isDemoMode: false)
+        return await AppStore(
+            preferences: preferences,
             db: db,
             prefs: prefs,
             secrets: secrets,
@@ -485,7 +535,27 @@ public final class AppStore {
         )
     }
 
-    public init(
+    public convenience init(
+        db: SQLiteDatabase,
+        prefs: JsonPrefsStore,
+        secrets: FileSecretStore,
+        tmdbCache: SQLiteTmdbCache?,
+        mediaProbeCache: SQLiteMediaProbeCache? = nil,
+        builtInTmdbToken: String = "",
+        isDemoMode: Bool = false,
+        fetchArtworkBytes: (@Sendable (URL) async -> Data?)? = nil,
+        clearArtworkCache: (@Sendable () async -> Void)? = nil
+    ) {
+        self.init(
+            preferences: StartupPreferences(prefs: prefs, secrets: secrets, isDemoMode: isDemoMode),
+            db: db, prefs: prefs, secrets: secrets, tmdbCache: tmdbCache, mediaProbeCache: mediaProbeCache,
+            builtInTmdbToken: builtInTmdbToken, isDemoMode: isDemoMode,
+            fetchArtworkBytes: fetchArtworkBytes, clearArtworkCache: clearArtworkCache
+        )
+    }
+
+    private init(
+        preferences: StartupPreferences,
         db: SQLiteDatabase,
         prefs: JsonPrefsStore,
         secrets: FileSecretStore,
@@ -513,38 +583,10 @@ public final class AppStore {
         }
         self.mediaProbe = resolvedMediaProbe
 
-        let defaultLang = AppL10n.defaultTmdbLanguage()
-        let savedKey = secrets.readTmdbApiKey() ?? ""
-        let loadedSettings = prefs.loadSettings(tmdbApiKey: savedKey, defaultTmdbLang: defaultLang)
-        let loadedConns: [ConnectionConfig]
-        if isDemoMode {
-            let savedConns = prefs.loadConnections()
-            loadedConns = savedConns.isEmpty ? [
-                ConnectionConfig(
-                    id: "demo-alist",
-                    name: "演示 Alist",
-                    type: .alist,
-                    endpoint: "http://nas.local:5244",
-                    username: "admin",
-                    libraryRoot: "/影视库",
-                    favorites: ["/下载/完成"]
-                ),
-                ConnectionConfig(
-                    id: "demo-local",
-                    name: "演示本地",
-                    type: .local,
-                    endpoint: "/Users/me/Downloads"
-                ),
-            ] : savedConns
-        } else {
-            loadedConns = prefs.loadConnections()
-        }
-        let defaultNaming = AppL10n.resolve(choice: loadedSettings.appLanguage).isEn
-            ? AppL10n.localizedPlayerPreset(.vidhub, isEn: true)
-            : NamingProfile.vidhub
-        let loadedNaming = prefs.loadNamingProfile(default: defaultNaming)
-        let loadedRules = prefs.loadTitleRules()
-
+        let loadedSettings = preferences.settings
+        let loadedConns = preferences.connections
+        let loadedNaming = preferences.naming
+        let loadedRules = preferences.rules
         self.settings = loadedSettings
         self.isSidebarCollapsed = loadedSettings.sidebarCollapsed
         self.connections = loadedConns
@@ -588,7 +630,7 @@ public final class AppStore {
         self.altTitleProxy = altProxy
 
         let recognizer = AnchorRecognizer(
-            parser: RuleBasedParser(),
+            parser: parser,
             metadata: metaProxy,
             altTitles: altProxy,
             hint: { [box] in box.settings.mediaHint },
@@ -647,10 +689,12 @@ public final class AppStore {
         self.taskManager = tm
         weakStoreBox.store = self
 
+        pressure.start { [weak self] in Task { await self?.releaseMemory() } }
         startWatchingTasks()
         Task { [weak self] in
             try? await tm.resumeInterrupted()
-            await self?.pingAllConnections()
+            guard let self, !self.isShutDown else { return }
+            await self.pingAllConnections()
         }
     }
 
@@ -729,58 +773,44 @@ public final class AppStore {
 
     // MARK: - Lightweight Off-Main-Thread Task Card Metadata
 
+    public func loadTaskCardMetaIfNeeded(_ id: TaskId) async {
+        if taskCardMeta[id] != nil {
+            _ = cardOrder.get(id)
+            return
+        }
+        guard cardMetaRequests[id] == nil,
+              let stage = previousTaskStages[id], TaskCardMeta.isRecognizedStage(stage) else { return }
+        await loadTaskCardMeta(id)
+    }
+
     public func refreshTaskCardMeta(_ id: TaskId) {
-        loadingCardMetaIds.insert(id)
-        let store = sqliteTaskStore
-        Task { [weak self] in
-            let loaded = await store.loadCardMeta(ids: [id])
-            guard let self else { return }
-            self.loadingCardMetaIds.remove(id)
-            if let meta = loaded[id] {
-                self.taskCardMeta[id] = meta
-            }
+        Task { [weak self] in await self?.loadTaskCardMeta(id) }
+    }
+
+    private func loadTaskCardMeta(_ id: TaskId) async {
+        let request = UUID()
+        cardMetaRequests[id] = request
+        let loaded = await sqliteTaskStore.loadCardMeta(ids: [id])
+        guard cardMetaRequests[id] == request else { return }
+        cardMetaRequests.removeValue(forKey: id)
+        if let meta = loaded[id], previousTaskStages[id].map(TaskCardMeta.isRecognizedStage) == true {
+            cacheCard(meta, for: id)
         }
     }
 
     public func updateTaskCardMeta(id: TaskId, review: TaskReview) {
-        taskCardMeta[id] = TaskCardMeta.from(scan: review.scan, decisions: review.decisions)
+        cardMetaRequests.removeValue(forKey: id)
+        cacheCard(TaskCardMeta.from(scan: review.scan, decisions: review.decisions), for: id)
     }
 
-    private func syncTaskCardMeta(for list: [TaskSummary], previousStages: [TaskId: TaskStage]) {
-        let liveIds = Set(list.map(\.id))
-        for key in Array(taskCardMeta.keys) where !liveIds.contains(key) {
-            taskCardMeta.removeValue(forKey: key)
+    private func cacheCard(_ meta: TaskCardMeta, for id: TaskId) {
+        if cardOrder.peek(id) == nil, cardOrder.count == cardOrder.capacity,
+           let oldest = cardOrder.removeOldest() {
+            taskCardMeta.removeValue(forKey: oldest.key)
         }
-
-        var toLoad: [TaskId] = []
-        for task in list {
-            if !TaskCardMeta.isRecognizedStage(task.stage) {
-                taskCardMeta.removeValue(forKey: task.id)
-                continue
-            }
-            let prev = previousStages[task.id]
-            let newlyRecognized = prev != nil && !TaskCardMeta.isRecognizedStage(prev!)
-            let missing = taskCardMeta[task.id] == nil
-            if (missing || newlyRecognized) && !loadingCardMetaIds.contains(task.id) {
-                loadingCardMetaIds.insert(task.id)
-                toLoad.append(task.id)
-            }
-        }
-
-        guard !toLoad.isEmpty else { return }
-        let store = sqliteTaskStore
-        Task { [weak self] in
-            let loaded = await store.loadCardMeta(ids: toLoad)
-            guard let self else { return }
-            for id in toLoad {
-                self.loadingCardMetaIds.remove(id)
-                if let meta = loaded[id] {
-                    self.taskCardMeta[id] = meta
-                }
-            }
-        }
+        cardOrder.put(id, true)
+        taskCardMeta[id] = meta
     }
-
     // MARK: - Settings, Connections, Naming & TitleRules Mutations
 
     public func updateSettings(_ mutate: (inout AppSettings) -> Void) {
@@ -841,6 +871,7 @@ public final class AppStore {
         if openConnectionId == id { openConnectionId = nil }
         secretStore.writeConnectionPassword(id, password: nil)
         secretStore.writeConnectionDirPasswords(id, dirPasswords: [:])
+        pingRequests.removeValue(forKey: id)
         connectionStatuses.removeValue(forKey: id)
         if let oldScanner = sizeScanners.removeValue(forKey: id) {
             Task {
@@ -960,26 +991,36 @@ public final class AppStore {
     }
 
     public func pingConnection(_ id: ConnectionId) async {
+        guard !isShutDown, connections.contains(where: { $0.id == id }) else { return }
+        let request = UUID()
+        pingRequests[id] = request
         connectionStatuses[id] = .checking
+        let result = await Self.ping(id, configBox: configBox, demoBackend: demoBackend)
+        guard pingRequests[id] == request else { return }
+        pingRequests.removeValue(forKey: id)
+        if !isShutDown { connectionStatuses[id] = result }
+    }
+
+    private nonisolated static func ping(
+        _ id: ConnectionId, configBox: EngineRuntimeConfigBox, demoBackend: (any StorageBackend)?
+    ) async -> ConnectionPingState {
         do {
-            let be = try backend(for: id)
-            try await be.ping()
-            connectionStatuses[id] = .online
+            let backend = try configBox.backend(for: id, demoBackend: demoBackend)
+            try await backend.ping()
+            return .online
         } catch let e as StorageError {
-            if e.code == .unauthorized {
-                connectionStatuses[id] = .unauthorized(e.message)
-            } else {
-                connectionStatuses[id] = .offline(e.message)
-            }
+            return e.code == .unauthorized ? .unauthorized(e.message) : .offline(e.message)
         } catch {
-            connectionStatuses[id] = .offline(error.localizedDescription)
+            return .offline(error.localizedDescription)
         }
     }
 
     public func pingAllConnections() async {
         let ids = connections.map(\.id)
         await withTaskGroup(of: Void.self) { group in
-            for id in ids {
+            for (index, id) in ids.enumerated() {
+                if index >= 4 { await group.next() }
+                guard !Task.isCancelled, !isShutDown else { break }
                 group.addTask { @MainActor [weak self] in
                     await self?.pingConnection(id)
                 }
@@ -1018,6 +1059,19 @@ public final class AppStore {
         guard !dirs.isEmpty else { return }
         try? await folderStatsStore?.deleteDirs(connection: connection, dirs: dirs)
     }
+
+    private func releaseMemory() async {
+        guard !isShutDown else { return }
+        for (id, scanner) in sizeScanners where id != openConnectionId || selectedTab != .sources {
+            await scanner.releaseMemoryCache()
+        }
+        await configBox.clearMetadataAndBackendCaches(preservingRequests: true)
+        await altTitleProxy?.clearCache()
+        await (taskManager as? DefaultTaskManager)?.releaseIdleReviews()
+        try? await database.executeScript("PRAGMA shrink_memory")
+    }
+
+    deinit { watchTasksHandle?.cancel() }
 
     public func clearCaches() async {
         await clearArtworkCache?()
@@ -1086,12 +1140,20 @@ public final class AppStore {
 
     private func applyTasksSnapshot(_ list: [TaskSummary], isInitial: Bool) {
         let oldStages = previousTaskStages
-        syncTaskCardMeta(for: list, previousStages: oldStages)
+        let nextStages = Dictionary(uniqueKeysWithValues: list.lazy.map { ($0.id, $0.stage) })
         if !isInitial {
             handleAutoRouteTransitions(nextList: list, previousStages: oldStages)
             emitStageTransitionToasts(nextList: list, previousStages: oldStages)
         }
-        previousTaskStages = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0.stage) })
+        previousTaskStages = nextStages
+
+        for id in Set(taskCardMeta.keys).union(cardMetaRequests.keys) {
+            if previousTaskStages[id].map(TaskCardMeta.isRecognizedStage) != true {
+                taskCardMeta.removeValue(forKey: id)
+                cardOrder.remove(id)
+                cardMetaRequests.removeValue(forKey: id)
+            }
+        }
 
         let nextPendingReviewCount = list.reduce(into: 0) { count, task in
             if task.stage == .awaitingReview { count += 1 }

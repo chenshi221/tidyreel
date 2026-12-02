@@ -64,61 +64,7 @@ struct WorksListPane: View {
                     ScrollView {
                         LazyVStack(spacing: 4) {
                             ForEach(visible) { group in
-                                GroupCardView(
-                                    store: store,
-                                    group: group,
-                                    decision: review.decisions[group.id] ?? GroupDecision(),
-                                    hasConflict: index.conflictGroups.contains(group.id),
-                                    completeness: viewModel.completenessByGroup[group.id],
-                                    canSplit: viewModel.hasMultipleVideosByGroup[group.id] ?? false,
-                                    isSelected: !viewModel.showUnassigned && viewModel.selectedGroupId == group.id,
-                                    canMerge: canMerge,
-                                    onSelect: {
-                                        viewModel.selectGroup(group.id, store: store)
-                                    },
-                                    onToggleCheck: { checked in
-                                        var d = viewModel.decision(for: group.id)
-                                        d.selected = checked
-                                        Task {
-                                            await viewModel.updateDecision(
-                                                store: store,
-                                                taskId: taskId,
-                                                groupId: group.id,
-                                                decision: d
-                                            )
-                                        }
-                                    },
-                                    onPickCandidate: { candidate in
-                                        var d = viewModel.decision(for: group.id)
-                                        if d.episodeGroupId != nil && d.match?.tmdbId != candidate.tmdbId {
-                                            d.episodeGroupId = nil
-                                        }
-                                        d.match = candidate
-                                        d.selected = true
-                                        Task {
-                                            await viewModel.updateDecision(
-                                                store: store,
-                                                taskId: taskId,
-                                                groupId: group.id,
-                                                decision: d
-                                            )
-                                        }
-                                    },
-                                    onCorrect: {
-                                        let m = effectiveMatch(group, review.decisions[group.id])
-                                        viewModel.activeSheet = .tmdbSearch(
-                                            group: group,
-                                            initialQuery: m?.title ?? group.anchorTitle
-                                        )
-                                    },
-                                    onMergeGroup: {
-                                        viewModel.activeSheet = .mergeGroup(source: group)
-                                    },
-                                    onSplitGroup: {
-                                        viewModel.activeSheet = .splitGroup(source: group, initialSelection: [])
-                                    }
-                                )
-                                .id(group.id)
+                                groupCard(group, review: review, index: index, canMerge: canMerge)
                             }
                         }
                         .padding(EdgeInsets(
@@ -336,6 +282,64 @@ struct WorksListPane: View {
                 }
             }
         }
+    }
+
+    private func groupCard(_ group: MediaGroup, review: TaskReview, index: ReviewIndex, canMerge: Bool) -> some View {
+        GroupCardView(
+            store: store,
+            group: group,
+            decision: review.decisions[group.id] ?? GroupDecision(),
+            hasConflict: index.conflictGroups.contains(group.id),
+            completeness: viewModel.completenessByGroup[group.id],
+            canSplit: viewModel.hasMultipleVideosByGroup[group.id] ?? false,
+            isSelected: !viewModel.showUnassigned && viewModel.selectedGroupId == group.id,
+            canMerge: canMerge,
+            onSelect: {
+                viewModel.selectGroup(group.id, store: store)
+            },
+            onToggleCheck: { checked in
+                var d = viewModel.decision(for: group.id)
+                d.selected = checked
+                Task {
+                    await viewModel.updateDecision(
+                        store: store,
+                        taskId: taskId,
+                        groupId: group.id,
+                        decision: d
+                    )
+                }
+            },
+            onPickCandidate: { candidate in
+                var d = viewModel.decision(for: group.id)
+                if d.episodeGroupId != nil && d.match?.tmdbId != candidate.tmdbId {
+                    d.episodeGroupId = nil
+                }
+                d.match = candidate
+                d.selected = true
+                Task {
+                    await viewModel.updateDecision(
+                        store: store,
+                        taskId: taskId,
+                        groupId: group.id,
+                        decision: d
+                    )
+                }
+            },
+            onCorrect: {
+                let m = effectiveMatch(group, review.decisions[group.id])
+                viewModel.activeSheet = .tmdbSearch(
+                    group: group,
+                    initialQuery: m?.title ?? group.anchorTitle
+                )
+            },
+            onMergeGroup: {
+                viewModel.activeSheet = .mergeGroup(source: group)
+            },
+            onSplitGroup: {
+                viewModel.activeSheet = .splitGroup(source: group, initialSelection: [])
+            }
+        )
+        .id(group.id)
     }
 }
 

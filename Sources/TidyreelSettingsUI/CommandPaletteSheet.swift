@@ -8,7 +8,8 @@ import TidyreelServices
 private struct PaletteSourceKey: Equatable {
     let connectionCount: Int
     let favoriteCount: Int
-    let taskCount: Int
+    let recentIds: [TaskId]
+    let recentMeta: [TaskCardMeta?]
     let isEn: Bool
     let isDark: Bool
 }
@@ -42,7 +43,8 @@ public struct CommandPaletteSheet: View {
         PaletteSourceKey(
             connectionCount: store.connections.count,
             favoriteCount: store.connections.reduce(0) { $0 + $1.favorites.count },
-            taskCount: store.tasks.count,
+            recentIds: store.tasks.prefix(10).map(\.id),
+            recentMeta: store.tasks.prefix(10).map { store.taskCardMeta[$0.id] },
             isEn: l10n.isEn,
             isDark: palette.isDark
         )
@@ -185,6 +187,12 @@ public struct CommandPaletteSheet: View {
         .background(palette.panel)
         .onAppear {
             rebuildAllItems()
+        }
+        .task(id: store.tasks.prefix(10).filter { TaskCardMeta.isRecognizedStage($0.stage) }.map(\.id)) {
+            for task in store.tasks.prefix(10) {
+                guard !Task.isCancelled else { return }
+                await store.loadTaskCardMetaIfNeeded(task.id)
+            }
         }
         .onChange(of: sourceKey) { _, _ in
             rebuildAllItems()

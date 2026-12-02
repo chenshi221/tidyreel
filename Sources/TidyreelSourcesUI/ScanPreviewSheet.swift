@@ -119,8 +119,8 @@ struct ScanPreviewSheet: View {
                 if !summary.topDirs.isEmpty {
                     let topNames = summary.topDirs.prefix(8).map { baseOf($0) }
                     let joined = topNames.joined(separator: l10n.isEn ? ", " : "、")
-                    let suffix = summary.topDirs.count > 8
-                        ? l10n.tr(" 等 \(summary.topDirs.count) 个", " (\(summary.topDirs.count) total)")
+                    let suffix = summary.topDirCount > 8
+                        ? l10n.tr(" 等 \(summary.topDirCount) 个", " (\(summary.topDirCount) total)")
                         : ""
                     Text(l10n.tr("包含：\(joined)\(suffix)", "Includes: \(joined)\(suffix)"))
                         .font(.system(size: TidyreelTypeScale.small))
@@ -252,7 +252,15 @@ struct ScanPreviewSheet: View {
                 isCancelled: { Task.isCancelled }
             )
             guard !Task.isCancelled else { return }
-            let candidateDirs = Array(Set(request.paths + result.topDirs).prefix(100))
+            var candidateDirs: [String] = []
+            var seen = Set<String>()
+            for paths in [request.paths, result.topDirs] {
+                for path in paths where seen.insert(path).inserted {
+                    candidateDirs.append(path)
+                    if candidateDirs.count == 100 { break }
+                }
+                if candidateDirs.count == 100 { break }
+            }
             let orgSet = await store.arePathsOrganized(
                 connection: request.connectionId,
                 paths: candidateDirs

@@ -301,3 +301,23 @@ struct StrategyAndTemplateTests {
         }
     }
 }
+
+@Test func splitSeasonBoundaryScale() {
+    let counts = (0..<500).map { $0.isMultiple(of: 7) ? 0 : 10 }
+    let inputs = (-1..<4999).map { EpisodeRef(1, $0) }
+    var expected: [EpisodeRef] = []
+    var totals = [0]
+    for count in counts { totals.append(totals[totals.count - 1] + count) }
+    let before = ContinuousClock().measure {
+        expected = inputs.map { ref in
+            var season = 1
+            while season < counts.count && ref.episode > totals[season] { season += 1 }
+            return EpisodeRef(season, ref.episode - totals[season - 1])
+        }
+    }
+    var actual: [EpisodeRef] = []
+    let after = ContinuousClock().measure { actual = applyStrategy(.splitSequential, inputs, counts) }
+    #expect(actual == expected)
+    #expect(applyStrategy(.splitSequential, [EpisodeRef(1, 5)], [4, -2, 7]) == [EpisodeRef(3, 3)])
+    print("5000 episodes across 500 seasons: reference \(before), indexed \(after)")
+}

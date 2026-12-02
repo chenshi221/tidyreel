@@ -149,71 +149,48 @@ public actor SQLiteTmdbCache: TmdbResponseCache {
         let cutoffMs = ttlWindowMs > 0 ? (nowMs - ttlWindowMs) : Int64.min
         let limit = maxEntries
 
-        let parsedEntries: [(key: String, json: String, updatedAtMs: Int64)]
+        // Untimestamped rows share the import time. Sorted insertion preserves the
+        // existing rowid tie-break, and later live writes always receive a newer time.
+        let importTime = nextTimestampMs(nowMs: nowMs)
         do {
-            let data = try Data(contentsOf: url)
-            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                Self.renameToMigrated(url: url)
-                return
-            }
-            let mapToImport: [String: Any]
-            if let nested = root["entries"] as? [String: Any], root.count == 1 {
-                mapToImport = nested
-            } else {
-                mapToImport = root
-            }
-
-            var extracted: [(key: String, json: String, updatedAtMs: Int64)] = []
-            extracted.reserveCapacity(mapToImport.count)
-
-            var fallbackClock = nextTimestampMs(nowMs: nowMs)
-            for (key, rawVal) in mapToImport.sorted(by: { $0.key < $1.key }) {
-                if let entry = Self.extractLegacyEntry(
-                    key: key,
-                    rawValue: rawVal,
-                    defaultTimestampMs: fallbackClock,
-                    cutoffMs: cutoffMs
-                ) {
-                    extracted.append(entry)
-                    fallbackClock += 1
-                }
-            }
-            if fallbackClock > lastTimestampMs {
-                lastTimestampMs = fallbackClock
-            }
-            parsedEntries = extracted
-        } catch {
-            // Corrupt legacy cache file should not block startup; move it aside so we don't retry every launch.
-            Self.renameToMigrated(url: url)
-            return
-        }
-
-        do {
+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
             try await db.withConnection { conn in
+                guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw CocoaError(.coderReadCorrupt)
+                }
+                let rows = root.count == 1 ? root["entries"] as? [String: Any] ?? root : root
+                guard limit > 0, !rows.isEmpty else { return }
                 try conn.withTransaction {
-                    if !parsedEntries.isEmpty && limit > 0 {
-                        let stmt = try conn.prepareCached("""
-                            INSERT INTO tmdb_http_cache (cache_key, json_text, updated_at)
-                            VALUES (?, ?, ?)
-                            ON CONFLICT(cache_key) DO UPDATE SET
-                                json_text = excluded.json_text,
-                                updated_at = excluded.updated_at
-                            WHERE excluded.updated_at >= tmdb_http_cache.updated_at
-                            """)
-                        for item in parsedEntries {
+                    let stmt = try conn.prepareCached("""
+                        INSERT INTO tmdb_http_cache (cache_key, json_text, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(cache_key) DO UPDATE SET
+                            json_text = excluded.json_text,
+                            updated_at = excluded.updated_at
+                        WHERE excluded.updated_at >= tmdb_http_cache.updated_at
+                        """)
+                    for key in rows.keys.sorted() {
+                        try autoreleasepool {
+                            guard let value = rows[key],
+                                  let item = Self.extractLegacyEntry(key: key, rawValue: value,
+                                                                     defaultTimestampMs: importTime,
+                                                                     cutoffMs: cutoffMs) else { return }
                             stmt.reset()
-                            try stmt.bindText(1, item.key)
+                            try stmt.bindText(1, key)
                             try stmt.bindText(2, item.json)
                             try stmt.bindInt64(3, item.updatedAtMs)
                             try stmt.step()
                         }
-                        try Self.trimEntries(conn: conn, maxEntries: limit, ttlMs: ttlWindowMs, nowMs: nowMs)
                     }
+                    try Self.trimEntries(conn: conn, maxEntries: limit, ttlMs: ttlWindowMs, nowMs: nowMs)
                 }
             }
             Self.renameToMigrated(url: url)
+        } catch is CocoaError {
+            // A corrupt legacy cache must not block startup or be retried every launch.
+            Self.renameToMigrated(url: url)
         } catch {
-            // Leave file untouched if database write failed transiently.
+            // Keep the source for a retry when SQLite is unavailable.
         }
     }
 

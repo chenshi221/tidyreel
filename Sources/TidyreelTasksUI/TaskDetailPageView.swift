@@ -174,6 +174,7 @@ public struct TaskDetailPageView: View {
         .environment(\.tidyreelReduceMotion, reduceMotion)
         .task(id: loadKey) {
             await loadDetailSnapshot(for: loadKey)
+            if !Task.isCancelled { await store.loadTaskCardMetaIfNeeded(taskId) }
         }
         .task(id: activePollBatch) {
             guard let activePollBatch else { return }

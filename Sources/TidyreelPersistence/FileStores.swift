@@ -117,29 +117,22 @@ public final class JsonPrefsStore: @unchecked Sendable {
         }
 
         let fm = FileManager.default
-        guard fm.fileExists(atPath: fileURL.path) else {
+        guard let rawData = try? Data(contentsOf: fileURL) else {
             self.data = [:]
             return
         }
 
         do {
-            let rawData = try Data(contentsOf: fileURL)
             guard let parsed = try JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
                 throw CocoaError(.coderReadCorrupt)
             }
             self.data = parsed
         } catch {
             // A corrupt prefs/secrets file must not brick the app; move it aside to .broken.
-            let brokenPath = fileURL.path + ".broken"
-            if !atomicRename(fileURL.path, to: brokenPath) {
-                if fm.fileExists(atPath: brokenPath) {
-                    try? fm.removeItem(atPath: brokenPath)
-                }
-                try? fm.moveItem(atPath: fileURL.path, toPath: brokenPath)
-            }
-            if restrictPermissions && fm.fileExists(atPath: brokenPath) {
-                applyRestrictedPermissions(brokenPath)
-            }
+            let backup = fileURL.appendingPathExtension("broken")
+            let destination = fm.fileExists(atPath: backup.path) ? backup.appendingPathExtension(UUID().uuidString) : backup
+            if restrictPermissions { applyRestrictedPermissions(fileURL.path) }
+            try? fm.moveItem(at: fileURL, to: destination)
             self.data = [:]
         }
     }
@@ -218,23 +211,16 @@ public final class JsonPrefsStore: @unchecked Sendable {
     /// Synchronously flushes any pending debounced write (and waits for any in-flight background
     /// write) to disk. Intended for clean shutdown (`applicationWillTerminate`).
     public func flushSync() {
-        guard let fileURL else { return }
         ioQueue.sync {
-            let encoded: Data?
             lock.lock()
             pendingFlushWorkItem?.cancel()
             pendingFlushWorkItem = nil
             flushToken &+= 1
-            if dirty {
-                encoded = serializeData(data)
-                dirty = false
+            if flushDebounceMs == 0 {
+                if dirty { flushImmediateLocked() }
+                lock.unlock()
             } else {
-                encoded = nil
-            }
-            lock.unlock()
-
-            if let encoded {
-                Self.writeAtomically(encoded, to: fileURL, restrictPermissions: restrictPermissions)
+                flushSnapshotAndUnlock()
             }
         }
     }
@@ -273,28 +259,38 @@ public final class JsonPrefsStore: @unchecked Sendable {
     }
 
     private func performScheduledFlush(expectedToken: UInt64) {
-        guard let fileURL else { return }
-        let encoded: Data?
         lock.lock()
-        if flushToken == expectedToken && dirty {
-            pendingFlushWorkItem = nil
-            encoded = serializeData(data)
-            dirty = false
-        } else {
-            encoded = nil
+        guard flushToken == expectedToken && dirty else {
+            lock.unlock()
+            return
         }
+        pendingFlushWorkItem = nil
+        flushSnapshotAndUnlock()
+    }
+
+    // Called on the serial I/O queue with lock held.
+    private func flushSnapshotAndUnlock() {
+        guard dirty, let fileURL else {
+            lock.unlock()
+            return
+        }
+        let expectedToken = flushToken
+        let snapshot = data
         lock.unlock()
 
-        if let encoded {
-            Self.writeAtomically(encoded, to: fileURL, restrictPermissions: restrictPermissions)
+        guard let encoded = serializeData(snapshot),
+              Self.writeAtomically(encoded, to: fileURL, restrictPermissions: restrictPermissions) else { return }
+        lock.withLock {
+            if flushToken == expectedToken { dirty = false }
         }
     }
 
     private func flushImmediateLocked() {
         guard let fileURL else { return }
-        dirty = false
-        guard let encoded = serializeData(data) else { return }
-        Self.writeAtomically(encoded, to: fileURL, restrictPermissions: restrictPermissions)
+        dirty = true
+        if let encoded = serializeData(data) {
+            dirty = !Self.writeAtomically(encoded, to: fileURL, restrictPermissions: restrictPermissions)
+        }
     }
 
     private func serializeData(_ snapshot: [String: Any]) -> Data? {
@@ -302,64 +298,38 @@ public final class JsonPrefsStore: @unchecked Sendable {
         return try? JSONSerialization.data(withJSONObject: snapshot, options: [.prettyPrinted, .sortedKeys])
     }
 
-    private static func writeAtomically(_ encoded: Data, to fileURL: URL, restrictPermissions: Bool) {
-        let fm = FileManager.default
-        let parentDir = fileURL.deletingLastPathComponent()
-        if !parentDir.path.isEmpty {
-            try? fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
-        }
-
-        let tmpPath = fileURL.path + ".tmp"
-        if writePayload(encoded, toPath: tmpPath, restrictPermissions: restrictPermissions) {
-            if atomicRename(tmpPath, to: fileURL.path) {
-                if restrictPermissions {
-                    applyRestrictedPermissions(fileURL.path)
-                }
-                return
-            }
-        }
-
-        // Cleanup tmp and fall back to direct write if atomic rename failed.
-        if fm.fileExists(atPath: tmpPath) {
-            try? fm.removeItem(atPath: tmpPath)
-        }
-        _ = writePayload(encoded, toPath: fileURL.path, restrictPermissions: restrictPermissions)
-    }
-
-    private static func writePayload(_ bytes: Data, toPath path: String, restrictPermissions: Bool) -> Bool {
-        if restrictPermissions {
-            let fd = path.withCString { cPath in
-                Darwin.open(cPath, O_CREAT | O_WRONLY | O_TRUNC, mode_t(0o600))
-            }
-            guard fd >= 0 else { return false }
-            _ = Darwin.fchmod(fd, mode_t(0o600))
-            let writtenOk: Bool = bytes.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return true }
-                var remaining = rawBuf.count
-                var offset = 0
-                while remaining > 0 {
-                    let n = Darwin.write(fd, base.advanced(by: offset), remaining)
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        return false
-                    }
-                    remaining -= n
-                    offset += n
-                }
+    @discardableResult
+    private static func writeAtomically(_ bytes: Data, to fileURL: URL, restrictPermissions: Bool) -> Bool {
+        let parent = fileURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            if !restrictPermissions {
+                try bytes.write(to: fileURL, options: .atomic)
                 return true
             }
-            _ = Darwin.fsync(fd)
-            _ = Darwin.close(fd)
-            applyRestrictedPermissions(path)
-            return writtenOk
-        } else {
-            do {
-                try bytes.write(to: URL(fileURLWithPath: path), options: [])
-                return true
-            } catch {
-                return false
-            }
+        } catch {
+            return false
         }
+
+        // The staging inode is private from creation through its atomic rename.
+        let temp = parent.appendingPathComponent(".tidyreel-" + UUID().uuidString).path
+        let fd = Darwin.open(temp, O_CREAT | O_EXCL | O_WRONLY, mode_t(0o600))
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.unlink(temp) }
+        let written = bytes.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress else { return true }
+            var offset = 0
+            while offset < buffer.count {
+                let count = Darwin.write(fd, base.advanced(by: offset), buffer.count - offset)
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { return false }
+                offset += count
+            }
+            return true
+        }
+        let synced = written && Darwin.fsync(fd) == 0
+        let closed = Darwin.close(fd) == 0
+        return synced && closed && atomicRename(temp, to: fileURL.path)
     }
 
     // MARK: - Typed Domain Helpers (prefs.json compatible)

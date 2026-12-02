@@ -93,6 +93,7 @@ internal final class ExecutionThrottledBackend: StorageBackend, RangeReadableBac
         self.sleepMs = sleepMs
     }
 
+    var managesReadRetries: Bool { true }
     var supportsServerBatching: Bool { inner.supportsServerBatching }
     var supportsAtomicRelocate: Bool { inner.supportsAtomicRelocate }
 
@@ -110,23 +111,18 @@ internal final class ExecutionThrottledBackend: StorageBackend, RangeReadableBac
 
     private func acquireSlot(afterOwnCooldown ownCooldown: TimeInterval) async {
         let intervalSec = Double(minIntervalMs) / 1000.0
-        let waitMs: Int = lock.withLock {
-            let now = ProcessInfo.processInfo.systemUptime
-            var scheduled = now
-            if minIntervalMs > 0 {
-                scheduled = max(scheduled, lastSlot + intervalSec)
+        var observed = ProcessInfo.processInfo.systemUptime
+        while !Task.isCancelled {
+            let scheduled = lock.withLock {
+                var earliest = minIntervalMs > 0 ? lastSlot + intervalSec : observed
+                if cooldownUntil > ownCooldown { earliest = max(earliest, cooldownUntil) }
+                if earliest <= observed, minIntervalMs > 0 { lastSlot = observed }
+                return earliest
             }
-            if cooldownUntil > ownCooldown && cooldownUntil > scheduled {
-                scheduled = cooldownUntil
-            }
-            if minIntervalMs > 0 {
-                lastSlot = scheduled
-            }
-            let diff = scheduled - now
-            return diff > 0 ? Int((diff * 1000.0).rounded(.up)) : 0
-        }
-        if waitMs > 0 {
-            await sleepMs(waitMs)
+            if scheduled <= observed { return }
+            let delay = ((scheduled - observed) * 1000).rounded(.up)
+            await sleepMs(Int(min(delay, Double(Int.max).nextDown)))
+            observed = max(scheduled, ProcessInfo.processInfo.systemUptime)
         }
     }
 
@@ -141,11 +137,13 @@ internal final class ExecutionThrottledBackend: StorageBackend, RangeReadableBac
         }
     }
 
-    private func call<T>(allowRetry: Bool = true, _ fn: () async throws -> T) async throws -> T {
+    private func call<T>(allowRetry: Bool = false, _ fn: () async throws -> T) async throws -> T {
         var attempt = 0
         var ownCooldown: TimeInterval = 0
         while true {
+            try Task.checkCancellation()
             await acquireSlot(afterOwnCooldown: ownCooldown)
+            try Task.checkCancellation()
             do {
                 return try await fn()
             } catch let e as StorageError {
@@ -167,7 +165,7 @@ internal final class ExecutionThrottledBackend: StorageBackend, RangeReadableBac
     }
 
     func list(_ dir: String, refresh: Bool) async throws -> [RemoteEntry] {
-        try await call { try await inner.list(dir, refresh: refresh) }
+        try await call(allowRetry: !inner.managesReadRetries) { try await inner.list(dir, refresh: refresh) }
     }
 
     func mkdirs(_ dir: String) async throws {
@@ -223,18 +221,18 @@ internal final class ExecutionThrottledBackend: StorageBackend, RangeReadableBac
     }
 
     func exists(_ path: String) async throws -> Bool {
-        try await call { try await inner.exists(path) }
+        try await call(allowRetry: !inner.managesReadRetries) { try await inner.exists(path) }
     }
 
     func read(_ path: String) async throws -> Data {
-        try await call { try await inner.read(path) }
+        try await call(allowRetry: !inner.managesReadRetries) { try await inner.read(path) }
     }
 
     func readRange(path: String, start: Int64, length: Int) async throws -> Data {
         guard let readable = inner as? any RangeReadableBackend else {
             throw StorageError(.other, "不支持分段读取")
         }
-        return try await call { try await readable.readRange(path: path, start: start, length: length) }
+        return try await call(allowRetry: !inner.managesReadRetries) { try await readable.readRange(path: path, start: start, length: length) }
     }
 
     func write(_ path: String, bytes: Data) async throws {
@@ -242,7 +240,7 @@ internal final class ExecutionThrottledBackend: StorageBackend, RangeReadableBac
     }
 
     func ping() async throws {
-        try await call { try await inner.ping() }
+        try await call(allowRetry: !inner.managesReadRetries) { try await inner.ping() }
     }
 
     func close() async {

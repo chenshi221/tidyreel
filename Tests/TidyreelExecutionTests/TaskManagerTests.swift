@@ -480,6 +480,28 @@ private func waitForTask(
 
 @Suite("DefaultTaskManager Tests")
 struct TaskManagerTests {
+    @Test("An open task subscription does not retain its manager")
+    func streamOwnerLifetime() async throws {
+        let history = MemoryHistoryStore()
+        let fs = MemoryStorageBackend()
+        var manager: DefaultTaskManager? = DefaultTaskManager(
+            backendFor: { _ in fs }, recognizer: FakeRecognizer(), planner: FakePlanner(),
+            executor: DefaultExecutor(history: history), history: history,
+            store: SpyTaskStore(), options: { _, mode in PlanOptions(mode: mode) }
+        )
+        final class WeakOwner { weak var manager: DefaultTaskManager? }
+        let owner = WeakOwner()
+        owner.manager = manager
+        let stream = manager!.watchAll()
+        var iterator = stream.makeAsyncIterator()
+        #expect(await iterator.next() != nil)
+        manager = nil
+        let deadline = ContinuousClock.now + .seconds(2)
+        while owner.manager != nil && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(owner.manager == nil)
+        if owner.manager == nil { #expect(await iterator.next() == nil) }
+    }
+
     @Test("Failed submissions stay unpublished and execution honors the reviewed deletion set")
     func submissionAndDeletionConsent() async throws {
         let fs = MemoryStorageBackend(initialSizes: ["/a/v.mkv": 1, "/a/ad.txt": 1, "/b/v.mkv": 1])
@@ -1349,6 +1371,10 @@ struct TaskManagerTests {
         _ = try await waitForTask(tm, id: id2) { $0.stage == .awaitingReview }
         #expect(await tm.hasCachedReview(id2) == true)
         #expect(await tm.hasCachedReview(id1) == false)
+        await tm.releaseIdleReviews()
+        #expect(await tm.hasCachedReview(id2) == false)
+        _ = try await tm.review(id2)
+        #expect(await tm.hasCachedReview(id2) == true)
 
         // Run, removeEmptyDirs, and undo each fire onPathsMutated
         try await tm.run(id2)

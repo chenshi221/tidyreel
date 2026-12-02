@@ -871,22 +871,16 @@ struct ExecutorTests {
         _ = try await collectStream(makeExecutor(hCol).undo(batch: firstBatch(hCol), backend: fCol))
         #expect(await fCol.allFilePaths() == ["/d/x/a.mkv", "/d/x/b.mkv"])
 
-        // 2. Exponential backoff 1s/2s/4s on rateLimited, network, busy; gives up after 3 retries
+        // 2. A rename with an ambiguous response must never be replayed.
         let delays = LockedBox<[Int]>([])
         let fails = LockedBox(0)
         let fsRetry = MemoryStorageBackend(initialSizes: sampleTree())
         let hRetry = MemoryHistoryStore()
-        let beRetry = HookBackend(fsRetry) { m, _ in
-            if m == "rename" {
-                let n = fails.withValue { v -> Int in
-                    let cur = v
-                    v += 1
-                    return cur
-                }
-                if n < 3 {
-                    let code: StorageErrorCode = n == 0 ? .rateLimited : (n == 1 ? .network : .busy)
-                    throw StorageError(code, "transient")
-                }
+        let beRetry = HookBackend(fsRetry) { method, args in
+            if method == "rename" {
+                fails.withValue { $0 += 1 }
+                try await fsRetry.rename(args[0], newName: args[1])
+                throw StorageError(.network, "response lost after rename")
             }
         }
         _ = try await collectStream(
@@ -897,7 +891,8 @@ struct ExecutorTests {
                 backend: beRetry
             )
         )
-        #expect(delays.value == [1000, 2000, 4000])
+        #expect(delays.value.isEmpty)
+        #expect(fails.value == 1)
         #expect((await fsRetry.allFilePaths()).contains("/d/M2.mkv"))
 
         // Non-retryable error fails immediately without backoff
@@ -1269,4 +1264,31 @@ struct ExecutorTests {
         #expect(await alistHistory.markBatchCalls == 1)
         #expect(statusCounts(try await alistHistory.records(batch: firstBatch(alistHistory))) == [.done: 9])
     }
+}
+
+@Test func blockedRelocationChainScale() {
+    let count = 1000
+    let ops = (0..<count).map { reloc("/d/\($0)", "/d/\($0 + 1)") }
+    var pending = ops
+    var reference: [OpId] = []
+    let before = ContinuousClock().measure {
+        while !pending.isEmpty {
+            let sources = Set(pending.map(\.src))
+            reference += pending.filter { !sources.contains($0.dst) }.map(\.id)
+            pending.removeAll { !sources.contains($0.dst) }
+        }
+    }
+    var blocked: [Int] = []
+    let after = ContinuousClock().measure {
+        blocked = DefaultExecutor.blockedRelocations(ops, vacating: []) { ($0.dst, $0.src) }
+    }
+    #expect(blocked.map { ops[$0].id } == reference)
+    print("1000 blocked relocations: reference \(before), indexed \(after)")
+}
+
+@Test func relocationDependenciesPreserveCyclesAndAlternativeVacaters() {
+    let ops = [reloc("a", "b"), reloc("b", "a"), reloc("c", "blocked"),
+               reloc("c", "free"), reloc("d", "c"), reloc("e", "blocked")]
+    let blocked = DefaultExecutor.blockedRelocations(ops, vacating: ["free"]) { ($0.dst, $0.src) }
+    #expect(blocked == [2, 5])
 }

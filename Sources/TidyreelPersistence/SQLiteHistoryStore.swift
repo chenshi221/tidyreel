@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import TidyreelModels
 
 /// Pure-Swift `HistoryStore` backed by `SQLiteDatabase`, 100% compatible with Drift's
@@ -12,6 +13,60 @@ public final class SQLiteHistoryStore: HistoryStore, @unchecked Sendable {
         let dst: String
     }
 
+    private struct FolderMoveIndex: Sendable {
+        var moves: [String: [FolderMove]] = [:]
+        // Destination -> batch -> move offsets in journal order.
+        var offsets: [String: [String: [Int]]] = [:]
+
+        mutating func append(_ move: FolderMove, batch: String) {
+            let index = moves[batch]?.count ?? 0
+            moves[batch, default: []].append(move)
+            offsets[move.dst, default: [:]][batch, default: []].append(index)
+        }
+
+        func reverseMappings(for path: String) -> [String: String] {
+            guard !offsets.isEmpty else { return [:] }
+            var latest: [String: Int] = [:]
+            forEachDestination(in: path) { batches in
+                for (batch, indices) in batches {
+                    if let last = indices.last { latest[batch] = max(latest[batch] ?? -1, last) }
+                }
+            }
+
+            var result: [String: String] = [:]
+            for (batch, start) in latest {
+                guard let journal = moves[batch] else { continue }
+                var current = path
+                var index: Int? = start
+                while let i = index {
+                    let move = journal[i]
+                    current = move.src + current.dropFirst(move.dst.count)
+                    index = nil
+                    // Only earlier records may undo this path's next enclosing rename.
+                    forEachDestination(in: current) { batches in
+                        guard let indices = batches[batch] else { return }
+                        var lo = 0
+                        var hi = indices.count
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2
+                            if indices[mid] < i { lo = mid + 1 } else { hi = mid }
+                        }
+                        if lo > 0 { index = max(index ?? -1, indices[lo - 1]) }
+                    }
+                }
+                if current != path { result[batch] = current }
+            }
+            return result
+        }
+
+        private func forEachDestination(in path: String, _ visit: ([String: [Int]]) -> Void) {
+            if let exact = offsets[path] { visit(exact) }
+            for i in path.indices where path[i] == "/" {
+                if let enclosing = offsets[String(path[..<i])] { visit(enclosing) }
+            }
+        }
+    }
+
     private struct MarkUpdate: Sendable {
         let op: OpId
         let status: OpStatus
@@ -20,7 +75,7 @@ public final class SQLiteHistoryStore: HistoryStore, @unchecked Sendable {
 
     private struct FolderMovesCacheState {
         var generation: UInt64 = 0
-        var byConnection: [ConnectionId: [String: [FolderMove]]] = [:]
+        var byConnection: [ConnectionId: FolderMoveIndex] = [:]
         var batchMeta: [BatchId: (connection: ConnectionId, hasFolderMoves: Bool)] = [:]
     }
 
@@ -33,6 +88,7 @@ public final class SQLiteHistoryStore: HistoryStore, @unchecked Sendable {
     }
 
     public func setCyclePhase(_ phase: RelocationCyclePhase, batch: BatchId, ops: [OpId]) async throws {
+        guard !ops.isEmpty else { return }
         try await db.withConnection { conn in
             try conn.withTransaction {
                 let stmt = try conn.prepareCached("UPDATE history_records SET cycle_phase = ? WHERE batch_id = ? AND op_id = ?")
@@ -42,6 +98,9 @@ public final class SQLiteHistoryStore: HistoryStore, @unchecked Sendable {
                     try stmt.bindText(2, batch.value)
                     try stmt.bindText(3, op.value)
                     try stmt.step()
+                    guard conn.changes() == 1 else {
+                        throw SQLiteError(code: SQLITE_NOTFOUND, message: "Missing cycle journal row for \(op.value)")
+                    }
                 }
             }
         }
@@ -417,7 +476,7 @@ public final class SQLiteHistoryStore: HistoryStore, @unchecked Sendable {
             if rawBatches.isEmpty { return [] }
 
             let countStmt = try conn.prepareCached("""
-                SELECT batch_id, status, COUNT(op_id)
+                SELECT batch_id, status, COUNT(*)
                 FROM history_records
                 GROUP BY batch_id, status
                 """)
@@ -464,7 +523,7 @@ public final class SQLiteHistoryStore: HistoryStore, @unchecked Sendable {
             (folderMovesState.byConnection[connection], folderMovesState.generation)
         }
 
-        let folderMoves: [String: [FolderMove]]
+        let folderMoves: FolderMoveIndex
         if let cachedMoves {
             folderMoves = cachedMoves
         } else {
@@ -487,11 +546,8 @@ public final class SQLiteHistoryStore: HistoryStore, @unchecked Sendable {
 
             for path in uniquePaths {
                 preFolderToOrig[path, default: []].append((nil, path))
-                for (batchId, moves) in folderMoves {
-                    let pre = Self.reverseMap(path: path, moves: moves)
-                    if pre != path {
-                        preFolderToOrig[pre, default: []].append((batchId, path))
-                    }
+                for (batchId, pre) in folderMoves.reverseMappings(for: path) {
+                    preFolderToOrig[pre, default: []].append((batchId, path))
                 }
             }
 
@@ -514,7 +570,7 @@ public final class SQLiteHistoryStore: HistoryStore, @unchecked Sendable {
                       AND history_records.dst IN (\(placeholders))
                       AND history_records.status = ?
                     """
-                let stmt = try conn.prepare(sql)
+                let stmt = try conn.prepareCached(sql)
                 try stmt.bindText(1, connection.value)
                 var bindIdx: Int32 = 2
                 for candidatePath in chunk {
@@ -584,7 +640,7 @@ public final class SQLiteHistoryStore: HistoryStore, @unchecked Sendable {
     private static func loadFolderMoves(
         conn: SQLiteConnection,
         connection: ConnectionId
-    ) throws -> [String: [FolderMove]] {
+    ) throws -> FolderMoveIndex {
         let stmt = try conn.prepareCached("""
             SELECT history_records.batch_id, history_records.src, history_records.dst
             FROM history_records
@@ -600,26 +656,14 @@ public final class SQLiteHistoryStore: HistoryStore, @unchecked Sendable {
         try stmt.bindText(3, OpKind.relocate.rawValue)
         try stmt.bindText(4, OpStatus.done.rawValue)
 
-        var byBatch: [String: [FolderMove]] = [:]
+        var index = FolderMoveIndex()
         while try stmt.step() {
             let batchId = stmt.columnText(0)
             let src = stmt.columnText(1)
             let dst = stmt.columnText(2)
-            byBatch[batchId, default: []].append(FolderMove(src: src, dst: dst))
+            index.append(FolderMove(src: src, dst: dst), batch: batchId)
         }
         stmt.reset()
-        return byBatch
-    }
-
-    private static func reverseMap(path: String, moves: [FolderMove]) -> String {
-        var cur = path
-        for move in moves.reversed() {
-            if cur == move.dst {
-                cur = move.src
-            } else if cur.hasPrefix(move.dst + "/") {
-                cur = move.src + String(cur.dropFirst(move.dst.count))
-            }
-        }
-        return cur
+        return index
     }
 }

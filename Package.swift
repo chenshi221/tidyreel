@@ -17,8 +17,13 @@ let package = Package(
             dependencies: []
         ),
         .target(
-            name: "TidyreelFakes",
+            name: "TidyreelDemoSupport",
             dependencies: ["TidyreelModels"]
+        ),
+
+        .target(
+            name: "TidyreelFakes",
+            dependencies: ["TidyreelModels", "TidyreelDemoSupport"]
         ),
 
         // Layer 1: 7 Core Engine Modules
@@ -104,7 +109,7 @@ let package = Package(
             name: "TidyreelServices",
             dependencies: [
                 "TidyreelModels",
-                "TidyreelFakes",
+                "TidyreelDemoSupport",
                 "TidyreelParser",
                 "TidyreelProbe",
                 "TidyreelMetadata",

@@ -12,8 +12,8 @@ struct UnassignedPane: View {
     @Environment(\.l10n) private var l10n
 
     var body: some View {
-        let files = viewModel.review?.scan.unassigned ?? []
-        let deletedPaths = viewModel.index?.plannedUnassignedDeletes ?? []
+        let files: [ScanFile] = viewModel.review?.scan.unassigned ?? []
+        let deletedPaths: Set<String> = viewModel.index?.plannedUnassignedDeletes ?? []
         let deletedCount = deletedPaths.count
         let hasGroups = !viewModel.assignableGroupTargets.isEmpty
         let flatItems = viewModel.unassignedFlatItems
@@ -98,56 +98,7 @@ struct UnassignedPane: View {
                             .padding(.top, 4)
 
                         ForEach(flatItems) { item in
-                            switch item {
-                            case .header(let dir):
-                                Text(dir)
-                                    .font(.system(size: TidyreelTypeScale.small))
-                                    .foregroundStyle(palette.textMuted)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .padding(.top, 14)
-                                    .padding(.bottom, 6)
-
-                            case .file(let file, let isFirst, let isLast):
-                                UnassignedFileRowView(
-                                    file: file,
-                                    willDelete: deletedPaths.contains(file.path),
-                                    hasGroups: hasGroups,
-                                    viewModel: viewModel,
-                                    showsBottomDivider: !isLast,
-                                    onToggleDelete: {
-                                        let currentDelete = deletedPaths.contains(file.path)
-                                        Task {
-                                            await viewModel.setUnassignedDelete(
-                                                store: store,
-                                                taskId: taskId,
-                                                filePath: file.path,
-                                                delete: !currentDelete
-                                            )
-                                        }
-                                    },
-                                    onAssign: { targetGroupId in
-                                        Task {
-                                            await viewModel.assignUnassigned(
-                                                store: store,
-                                                taskId: taskId,
-                                                filePath: file.path,
-                                                targetGroup: targetGroupId
-                                            )
-                                        }
-                                    }
-                                )
-                                .background(palette.panel)
-                                .clipShape(
-                                    UnevenRoundedRectangle(
-                                        topLeadingRadius: isFirst ? TidyreelRadii.lg : 0,
-                                        bottomLeadingRadius: isLast ? TidyreelRadii.lg : 0,
-                                        bottomTrailingRadius: isLast ? TidyreelRadii.lg : 0,
-                                        topTrailingRadius: isFirst ? TidyreelRadii.lg : 0,
-                                        style: .continuous
-                                    )
-                                )
-                            }
+                            row(for: item, deletedPaths: deletedPaths, hasGroups: hasGroups)
                         }
                     }
                     .padding(EdgeInsets(top: 4, leading: 20, bottom: 104, trailing: 20))
@@ -174,6 +125,60 @@ struct UnassignedPane: View {
             "共 \(totalCount) 个未归类文件：其中 \(deletedCount) 个已计划在整理时永久删除，其余原样保留。",
             "\(l10n.plural(totalCount, "unassigned file")): \(deletedCount) scheduled for permanent deletion; the rest will be kept."
         )
+    }
+
+    @ViewBuilder
+    private func row(for item: UnassignedListItem, deletedPaths: Set<String>, hasGroups: Bool) -> some View {
+        switch item {
+        case .header(let dir):
+            Text(dir)
+                .font(.system(size: TidyreelTypeScale.small))
+                .foregroundStyle(palette.textMuted)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.top, 14)
+                .padding(.bottom, 6)
+
+        case .file(let file, let isFirst, let isLast):
+            UnassignedFileRowView(
+                file: file,
+                willDelete: deletedPaths.contains(file.path),
+                hasGroups: hasGroups,
+                viewModel: viewModel,
+                showsBottomDivider: !isLast,
+                onToggleDelete: {
+                    let currentDelete = deletedPaths.contains(file.path)
+                    Task {
+                        await viewModel.setUnassignedDelete(
+                            store: store,
+                            taskId: taskId,
+                            filePath: file.path,
+                            delete: !currentDelete
+                        )
+                    }
+                },
+                onAssign: { targetGroupId in
+                    Task {
+                        await viewModel.assignUnassigned(
+                            store: store,
+                            taskId: taskId,
+                            filePath: file.path,
+                            targetGroup: targetGroupId
+                        )
+                    }
+                }
+            )
+            .background(palette.panel)
+            .clipShape(
+                UnevenRoundedRectangle(
+                    topLeadingRadius: isFirst ? TidyreelRadii.lg : 0,
+                    bottomLeadingRadius: isLast ? TidyreelRadii.lg : 0,
+                    bottomTrailingRadius: isLast ? TidyreelRadii.lg : 0,
+                    topTrailingRadius: isFirst ? TidyreelRadii.lg : 0,
+                    style: .continuous
+                )
+            )
+        }
     }
 }
 

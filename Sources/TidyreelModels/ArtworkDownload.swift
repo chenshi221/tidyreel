@@ -108,7 +108,7 @@ public enum ArtworkDownload {
         } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
             throw StorageError(.other, "下载 \(url.absoluteString)：文件过大（超过 32 MiB 限制）")
         } catch {
-            throw StorageError(.network, "下载 \(url.absoluteString)：\(error.localizedDescription)")
+            throw StorageError(.network, "下载 \(url.absoluteString)：\(error.localizedDescription)", retryExhausted: true)
         }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let code: StorageErrorCode
@@ -118,12 +118,18 @@ public enum ArtworkDownload {
             case 401, 403: code = .unauthorized
             default: code = .network
             }
-            throw StorageError(code, "下载 \(url.absoluteString)：HTTP \(http.statusCode)")
+            throw StorageError(code, "下载 \(url.absoluteString)：HTTP \(http.statusCode)", retryExhausted: true)
         }
         return data
     }
 
     public static func fetch(_ url: URL, session: URLSession) async throws -> (Data, URLResponse) {
+        try await HTTPReadRetry.perform {
+            try await fetchOnce(url, session: session)
+        }
+    }
+
+    private static func fetchOnce(_ url: URL, session: URLSession) async throws -> (Data, URLResponse) {
         let request = Request()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in

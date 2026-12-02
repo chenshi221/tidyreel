@@ -783,6 +783,13 @@ public struct StorageError: Error, LocalizedError, Equatable, Sendable {
     public var code: StorageErrorCode
     public var message: String
 
+    package private(set) var retryExhausted = false
+
+    package init(_ code: StorageErrorCode, _ message: String, retryExhausted: Bool) {
+        self.init(code, message)
+        self.retryExhausted = retryExhausted
+    }
+
     public init(_ code: StorageErrorCode, _ message: String) {
         self.code = code
         self.message = message

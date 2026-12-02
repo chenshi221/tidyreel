@@ -130,6 +130,8 @@ func parseFastISO8601Date(_ str: String) -> Date? {
 }
 
 public actor AlistBackend: RangeReadableBackend {
+    public nonisolated var managesReadRetries: Bool { true }
+
     private static let perPage = 500
     private static let maxListConcurrency = 4
     private static let rawURLCacheTTL: TimeInterval = 90
@@ -155,7 +157,8 @@ public actor AlistBackend: RangeReadableBackend {
     private let credentials: Credentials
     private var token: String?
     private let transport: any StorageHTTPTransport
-    private var loginTask: Task<String, Error>?
+    private var loginTask: SharedRead<Void>?
+    private var loginGeneration: UInt64 = 0
     private var rawURLCache: [String: CachedRawURL] = [:]
 
     public init(
@@ -199,7 +202,8 @@ public actor AlistBackend: RangeReadableBackend {
     }
 
     private func parseEnvelope(data: Data, response: HTTPURLResponse) -> AlistEnvelope {
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        if (200..<300).contains(response.statusCode),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let code = (json["code"] as? NSNumber)?.intValue {
             let message = (json["message"] as? String) ?? (json["message"].map { "\($0)" } ?? "")
             let payload = json["data"] is NSNull ? nil : json["data"]
@@ -216,6 +220,23 @@ public actor AlistBackend: RangeReadableBackend {
         return AlistEnvelope(code: status, message: "HTTP \(status)", data: nil)
     }
 
+    /// Alist frequently reports application errors inside HTTP 200. Decode each page
+    /// once and apply one retry budget across connection, HTTP and envelope failures.
+    private func readAPI<Value>(
+        _ request: URLRequest, decode: (Data, HTTPURLResponse) -> (Value, Int)
+    ) async throws -> Value {
+        let result = try await HTTPReadRetry.perform(status: { (result: (Value, Int, String?)) in
+            (result.1, result.2)
+        }) {
+            let (data, response) = try await self.transport.send(request, followRedirects: true)
+            let (value, code) = decode(data, response)
+            // Application code 500 also denotes permanent domain errors, e.g. a missing file.
+            let status = response.statusCode == 200 ? (code == 500 ? 200 : code) : response.statusCode
+            return (value, status, response.value(forHTTPHeaderField: "Retry-After"))
+        }
+        return result.0
+    }
+
     private func postJSON(_ api: String, body: [String: Any], token: String?) async throws -> AlistEnvelope {
         let url = try apiURL(api)
         var req = URLRequest(url: url)
@@ -228,10 +249,17 @@ public actor AlistBackend: RangeReadableBackend {
 
         let (data, http): (Data, HTTPURLResponse)
         do {
-            (data, http) = try await transport.send(req, followRedirects: true)
+            if api == "/api/fs/get" {
+                return try await readAPI(req) { data, response in
+                    let envelope = parseEnvelope(data: data, response: response)
+                    return (envelope, envelope.code)
+                }
+            }
+            (data, http) = try await transport.sendBackendRequest(req, followRedirects: true)
         } catch let sErr as StorageError {
             throw sErr
         } catch {
+            try Task.checkCancellation()
             throw StorageError(.network, "Alist 请求失败（\(api)）：\(describeTransportError(error))")
         }
         return parseEnvelope(data: data, response: http)
@@ -276,20 +304,23 @@ public actor AlistBackend: RangeReadableBackend {
     }
 
     private func login() async throws {
-        if let existing = loginTask {
-            let newToken = try await existing.value
-            self.token = newToken
+        try Task.checkCancellation()
+        if let existing = loginTask, !existing.isCancelled {
+            try await existing.value()
             return
         }
-        let task = Task<String, Error> {
-            try await performLogin()
+        loginGeneration &+= 1
+        let generation = loginGeneration
+        let task = SharedRead<Void>(on: self) { backend in
+            defer {
+                if generation == backend.loginGeneration { backend.loginTask = nil }
+            }
+            let token = try await backend.performLogin()
+            try Task.checkCancellation()
+            if generation == backend.loginGeneration { backend.token = token }
         }
-        self.loginTask = task
-        defer {
-            self.loginTask = nil
-        }
-        let newToken = try await task.value
-        self.token = newToken
+        loginTask = task
+        try await task.value()
     }
 
     private func performLogin() async throws -> String {
@@ -329,10 +360,11 @@ public actor AlistBackend: RangeReadableBackend {
             if token == nil && canLogin {
                 try await login()
             }
+            let generation = loginGeneration
             let used = token
             let res = try await send(used)
             if res.code == 401 && attempt == 0 && canLogin {
-                if token == used {
+                if token == used && loginGeneration == generation {
                     token = nil
                 }
                 attempt += 1
@@ -361,7 +393,8 @@ public actor AlistBackend: RangeReadableBackend {
         dir: String
     ) -> DecodedListPage {
         autoreleasepool {
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard (200..<300).contains(response.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let code = (json["code"] as? NSNumber)?.intValue else {
                 let status = response.statusCode
                 if status == 200 {
@@ -425,6 +458,7 @@ public actor AlistBackend: RangeReadableBackend {
             if token == nil && canLogin {
                 try await login()
             }
+            let generation = loginGeneration
             let used = token
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
@@ -434,18 +468,21 @@ public actor AlistBackend: RangeReadableBackend {
             }
             req.httpBody = bodyBytes
 
-            let (data, http): (Data, HTTPURLResponse)
+            let decoded: DecodedListPage
             do {
-                (data, http) = try await transport.send(req, followRedirects: true)
+                decoded = try await readAPI(req) { data, response in
+                    let page = Self.decodeListPage(data: data, response: response, dir: dir)
+                    return (page, page.code)
+                }
             } catch let sErr as StorageError {
                 throw sErr
             } catch {
+                try Task.checkCancellation()
                 throw StorageError(.network, "Alist 请求失败（/api/fs/list）：\(describeTransportError(error))")
             }
 
-            let decoded = Self.decodeListPage(data: data, response: http, dir: dir)
             if decoded.code == 401 && attempt == 0 && canLogin {
-                if token == used {
+                if token == used && loginGeneration == generation {
                     token = nil
                 }
                 attempt += 1
@@ -472,66 +509,30 @@ public actor AlistBackend: RangeReadableBackend {
         out.reserveCapacity(min(max(first.total, first.entries.count), 100_000))
         out.append(contentsOf: first.entries)
 
-        let effectivePerPage = first.entries.count
-        if first.total > Self.perPage {
-            let remainingItems = first.total - effectivePerPage
-            let extraPages = (remainingItems / effectivePerPage) + (remainingItems % effectivePerPage == 0 ? 0 : 1)
-            let totalPages = 1 + extraPages
-            if totalPages >= 2 {
-                var pages = Array<[RemoteEntry]?>(repeating: nil, count: totalPages - 1)
-                try await withThrowingTaskGroup(of: (Int, [RemoteEntry]).self) { group in
-                    var nextPage = 2
-                    var inFlight = 0
-                    while nextPage <= totalPages && inFlight < Self.maxListConcurrency {
-                        let p = nextPage
-                        nextPage += 1
-                        inFlight += 1
-                        group.addTask {
-                            let res = try await self.fetchListPage(
-                                dir: dir,
-                                dirPassword: dirPassword,
-                                page: p,
-                                refresh: false
-                            )
-                            return (p, res.entries)
-                        }
-                    }
-                    while let (p, entries) = try await group.next() {
-                        pages[p - 2] = entries
-                        inFlight -= 1
-                        if nextPage <= totalPages {
-                            let next = nextPage
-                            nextPage += 1
-                            inFlight += 1
-                            group.addTask {
-                                let res = try await self.fetchListPage(
-                                    dir: dir,
-                                    dirPassword: dirPassword,
-                                    page: next,
-                                    refresh: false
-                                )
-                                return (next, res.entries)
-                            }
-                        }
-                    }
-                }
-                for pageEntries in pages {
-                    if let pageEntries {
-                        out.append(contentsOf: pageEntries)
-                    }
-                }
-                return out
-            }
-        }
-
+        let pageSize = first.entries.count
+        let totalPages = (first.total - 1) / pageSize + 1
         var page = 2
-        while out.count < first.total {
-            let next = try await fetchListPage(dir: dir, dirPassword: dirPassword, page: page, refresh: false)
-            if next.entries.isEmpty {
-                break
+        while page <= totalPages {
+            try Task.checkCancellation()
+            let concurrency = first.total > Self.perPage ? Self.maxListConcurrency : 1
+            let count = min(concurrency, totalPages - page + 1)
+            var pages = Array(repeating: [RemoteEntry](), count: count)
+            try await withThrowingTaskGroup(of: (Int, [RemoteEntry]).self) { group in
+                for index in 0..<count {
+                    let number = page + index
+                    group.addTask {
+                        let result = try await self.fetchListPage(dir: dir, dirPassword: dirPassword, page: number, refresh: false)
+                        return (index, result.entries)
+                    }
+                }
+                for try await (index, entries) in group { pages[index] = entries }
             }
-            out.append(contentsOf: next.entries)
-            page += 1
+            for entries in pages {
+                if entries.isEmpty { return out }
+                out.append(contentsOf: entries)
+            }
+            if totalPages - page < count { break }
+            page += count
         }
         return out
     }
@@ -619,10 +620,11 @@ public actor AlistBackend: RangeReadableBackend {
 
         let (data, http): (Data, HTTPURLResponse)
         do {
-            (data, http) = try await transport.send(req, followRedirects: true)
+            (data, http) = try await transport.sendBackendRequest(req, followRedirects: true)
         } catch let sErr as StorageError {
             throw sErr
         } catch {
+            try Task.checkCancellation()
             throw StorageError(.network, "读取文件失败（\(path)）：\(describeTransportError(error))")
         }
 
@@ -701,7 +703,7 @@ public actor AlistBackend: RangeReadableBackend {
             resolved = try await fetchAndCacheRawURL(path: path, cacheKey: cacheKey)
         }
 
-        let end = start + Int64(length) - 1
+        let end = start + min(Int64(length - 1), Int64.max - start)
         let rangeHeader = "bytes=\(start)-\(end)"
 
         while true {
@@ -714,10 +716,11 @@ public actor AlistBackend: RangeReadableBackend {
 
             let (data, http): (Data, HTTPURLResponse)
             do {
-                (data, http) = try await transport.send(req, followRedirects: true)
+                (data, http) = try await transport.sendBackendRequest(req, followRedirects: true)
             } catch let sErr as StorageError {
                 throw sErr
             } catch {
+                try Task.checkCancellation()
                 throw StorageError(.network, "分段读取文件失败（\(path)）：\(describeTransportError(error))")
             }
 
@@ -742,7 +745,7 @@ public actor AlistBackend: RangeReadableBackend {
                 if s >= data.count {
                     return Data()
                 }
-                let e = min(data.count, s + length)
+                let e = s + min(data.count - s, length)
                 return data.subdata(in: s..<e)
             }
             throw StorageError(
@@ -780,10 +783,11 @@ public actor AlistBackend: RangeReadableBackend {
 
             let (data, http): (Data, HTTPURLResponse)
             do {
-                (data, http) = try await transport.send(req, followRedirects: true)
+                (data, http) = try await transport.sendBackendRequest(req, followRedirects: true)
             } catch let sErr as StorageError {
                 throw sErr
             } catch {
+                try Task.checkCancellation()
                 throw StorageError(.network, "上传文件失败（\(path)）：\(describeTransportError(error))")
             }
             return parseEnvelope(data: data, response: http)
@@ -988,6 +992,9 @@ public actor AlistBackend: RangeReadableBackend {
     }
 
     public func close() async {
+        loginGeneration &+= 1
+        loginTask?.cancel()
+        loginTask = nil
         rawURLCache.removeAll()
     }
 }

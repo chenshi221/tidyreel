@@ -229,6 +229,10 @@ public actor DefaultTaskManager: TaskManager {
     }
 
     /// Test inspection helper verifying lazy review memory eviction.
+    deinit {
+        for continuation in watchers.values { continuation.finish() }
+    }
+
     internal func hasCachedReview(_ id: TaskId) async -> Bool {
         try? await ensureLoaded()
         return tasks[id]?.scan != nil
@@ -330,7 +334,11 @@ public actor DefaultTaskManager: TaskManager {
         t.scanDirty = false
     }
 
-    private func evictOtherCachedReviews(keeping keepId: TaskId) {
+    package func releaseIdleReviews() {
+        evictOtherCachedReviews(keeping: nil)
+    }
+
+    private func evictOtherCachedReviews(keeping keepId: TaskId?) {
         for (otherId, other) in tasks where otherId != keepId {
             if other.summary.stage == .awaitingReview &&
                 other.scan != nil &&
@@ -481,8 +489,8 @@ public actor DefaultTaskManager: TaskManager {
     nonisolated public func watchAll() -> AsyncStream<[TaskSummary]> {
         let watcherId = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            continuation.onTermination = { _ in
-                Task { await self.removeWatcher(watcherId) }
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeWatcher(watcherId) }
             }
             Task {
                 await self.addWatcher(watcherId, continuation: continuation)
@@ -496,8 +504,8 @@ public actor DefaultTaskManager: TaskManager {
             continuation.finish()
             return
         }
+        if case .terminated = continuation.yield(snapshot()) { return }
         watchers[id] = continuation
-        continuation.yield(snapshot())
     }
 
     private func removeWatcher(_ id: UUID) {
@@ -1678,7 +1686,16 @@ public actor DefaultTaskManager: TaskManager {
             t.cachedExistingDirs = built.existingDirs
             t.cachedListedDirs = built.listedDirs
 
-            let allFiles = scan.groups.flatMap(\.files) + scan.unassigned
+            var videoCount = 0
+            var subtitleCount = 0
+            var folders = Set<String>()
+            func count(_ file: ScanFile) {
+                if file.role == .video { videoCount += 1 }
+                if file.role == .subtitle { subtitleCount += 1 }
+                folders.insert(dirOf(file.path))
+            }
+            for group in scan.groups { for file in group.files { count(file) } }
+            for file in scan.unassigned { count(file) }
             try await saveReview(t, scan: scan, decisions: decisions, unassignedDeletes: t.unassignedDeletes)
             if isStale() { return }
 
@@ -1691,9 +1708,9 @@ public actor DefaultTaskManager: TaskManager {
                     stage: .awaitingReview,
                     message: "识别完成，请确认结果后继续执行",
                     imported: files.count,
-                    videos: allFiles.filter { $0.role == .video }.count,
-                    folders: Set(allFiles.map { dirOf($0.path) }).count,
-                    subtitles: allFiles.filter { $0.role == .subtitle }.count
+                    videos: videoCount,
+                    folders: folders.count,
+                    subtitles: subtitleCount
                 )
             )
         } catch {
@@ -1743,7 +1760,9 @@ public actor DefaultTaskManager: TaskManager {
         }
 
         var dirs: [String] = []
-        var parentCache: [String: [RemoteEntry]] = [:]
+        let roots = Set(t.summary.paths)
+        var listedParents = Set<String>()
+        var selectedEntries: [String: RemoteEntry] = [:]
         var foundAny = false
 
         for root in t.summary.paths {
@@ -1754,16 +1773,14 @@ public actor DefaultTaskManager: TaskManager {
                 continue
             }
             let parent = dirOf(root)
-            let siblings: [RemoteEntry]
-            if let cached = parentCache[parent] {
-                siblings = cached
-            } else {
+            if listedParents.insert(parent).inserted {
                 let listed = try await be.list(parent, refresh: refresh)
-                parentCache[parent] = listed
-                siblings = listed
+                for entry in listed where roots.contains(entry.path) && selectedEntries[entry.path] == nil {
+                    selectedEntries[entry.path] = entry
+                }
             }
             if tracker.isStale(gen: gen) { break }
-            guard let entry = siblings.first(where: { $0.path == root }) else { continue }
+            guard let entry = selectedEntries[root] else { continue }
             foundAny = true
             if entry.isDir {
                 dirs.append(root)

@@ -470,6 +470,7 @@ struct ParserTests {
         for (input, want) in valid {
             #expect(parseChineseInt(input) == want, Comment(rawValue: input))
         }
+        #expect(parseChineseInt(String(repeating: "九", count: 20)) == nil)
         for invalid in ["", "abc", "零十", "零百", "一百零十", "一二十", "二十三四", "十十"] {
             #expect(parseChineseInt(invalid) == nil, Comment(rawValue: invalid))
         }

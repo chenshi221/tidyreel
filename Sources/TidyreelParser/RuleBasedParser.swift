@@ -11,13 +11,12 @@ public struct RuleBasedParser: FilenameParser, Sendable {
     }
 
     public func parse(_ fileName: String, parentDirs: [String] = []) -> ParsedName {
-        let leaf: String = {
-            let slashSplit = fileName.replacingOccurrences(of: "\\", with: "/")
-            if let idx = slashSplit.lastIndex(of: "/") {
-                return String(slashSplit[slashSplit.index(after: idx)...])
-            }
-            return slashSplit
-        }()
+        let leaf: String
+        if let separator = fileName.lastIndex(where: { $0 == "/" || $0 == "\\" }) {
+            leaf = String(fileName[fileName.index(after: separator)...])
+        } else {
+            leaf = fileName
+        }
         let a = analyzeName(leaf, isFile: true)
 
         // Folder info: nearest folder with a title wins; season/special/extra folders

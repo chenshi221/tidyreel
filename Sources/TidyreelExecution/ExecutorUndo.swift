@@ -194,21 +194,17 @@ extension DefaultExecutor {
                 .filter { $0.kind == .relocate && $0.src != $0.dst && isParked($0) }
                 .map(\.id)
         )
-        var cand = mappedFiles.filter {
+        let candidates = mappedFiles.filter {
             $0.kind == .relocate &&
                 $0.src != $0.dst &&
                 (present.contains($0.dst) || parkedIds.contains($0.id))
         }
-        while true {
-            let vacating = Set(
-                cand.filter { present.contains($0.dst) && !parkedIds.contains($0.id) }.map(\.dst)
-            )
-            let keep = cand.filter { !present.contains($0.src) || vacating.contains($0.src) }
-            if keep.count == cand.count { break }
-            cand = keep
-        }
-
-        let undoing = Set(cand.map(\.id))
+        let blocked = Set(Self.blockedRelocations(candidates, vacating: []) { op in
+            let needs = present.contains(op.src) ? op.src : nil
+            let frees = parkedIds.contains(op.id) ? nil : op.dst
+            return (needs, frees)
+        })
+        let undoing = Set(candidates.enumerated().compactMap { blocked.contains($0.offset) ? nil : $0.element.id })
         var inverse: [RenameOp] = []
         var parkedInverse: [RenameOp] = []
         var byId: [OpId: RenameOp] = [:]

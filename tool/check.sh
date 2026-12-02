@@ -14,5 +14,5 @@ swift_build=$(sed -n 's/^    public static let appBuild = \(.*\)$/\1/p' Sources/
   exit 1
 }
 
-tool/swift_debug.sh build --product tidyreel
+# SwiftPM builds all package products, including tidyreel, in the test graph.
 tool/swift_debug.sh test --parallel

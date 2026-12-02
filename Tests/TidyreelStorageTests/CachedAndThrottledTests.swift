@@ -12,12 +12,17 @@ private actor CountingStorageBackend: RangeReadableBackend {
     private(set) var removes: [[String]] = []
     private(set) var closed = false
 
-    init(_ files: [String: Int] = [:]) {
+    private let beforeList: @Sendable (String) async -> Void
+
+    init(_ files: [String: Int] = [:], beforeList: @escaping @Sendable (String) async -> Void = { _ in }) {
+        self.beforeList = beforeList
         self.mem = MemoryStorageBackend(initialSizes: files)
     }
 
     func list(_ dir: String, refresh: Bool) async throws -> [RemoteEntry] {
         lists.append(dir)
+        await beforeList(dir)
+        try Task.checkCancellation()
         return try await mem.list(dir, refresh: refresh)
     }
 
@@ -138,6 +143,40 @@ private final class MutableClock: @unchecked Sendable {
 
 @Suite("CachedBackend & ThrottledBackend Tests")
 struct CachedAndThrottledTests {
+    @Test("Pending admission is bounded and memory release preserves an active request")
+    func pressureDuringPendingListing() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let inner = CountingStorageBackend(["/a/x": 1, "/b/y": 1]) { dir in
+            if dir == "/a" {
+                started.continuation.finish()
+                for await _ in release.stream {}
+            }
+        }
+        let cache = CachedBackend(inner, maxEntries: 1)
+        async let pending = cache.list("/a")
+        for await _ in started.stream {}
+        #expect(try await cache.list("/b").count == 1)
+        #expect(await !cache.isCached("/b"))
+        await cache.releaseMemory()
+        #expect(await cache.isCached("/a"))
+        release.continuation.finish()
+        let entries = try await pending
+        #expect(entries.count == 1)
+    }
+
+    @Test("Releasing memory drops resolved listings and leaves the backend usable")
+    func releaseMemoryWithoutClosing() async throws {
+        let inner = CountingStorageBackend(["/a/x": 1])
+        let cache = CachedBackend(inner)
+        _ = try await cache.list("/a")
+        await cache.releaseMemory()
+        #expect(await !cache.isCached("/a"))
+        #expect(try await cache.list("/a").count == 1)
+        #expect(await inner.lists == ["/a", "/a"])
+        #expect(await !inner.closed)
+    }
+
     // MARK: - CachedBackend
 
     @Test("CachedBackend deduplicates concurrent & repeat listings, expires by TTL, and supports listRecent")
@@ -472,4 +511,21 @@ struct CachedAndThrottledTests {
         #expect(Array(data) == [1, 2])
         #expect(box.delays == [800])
     }
+}
+
+@Test("Cancelling a waiting throttle slot never starts its mutation")
+func cancelThrottledMutation() async throws {
+    let (entered, signal) = AsyncStream<Void>.makeStream()
+    let inner = CountingStorageBackend(["/a": 1])
+    let backend = ThrottledBackend(testing: inner, minIntervalMs: { 1000 }, sleepMs: { _ in
+        signal.yield()
+        try await Task.sleep(for: .seconds(60))
+    }, nowMs: { 0 })
+    _ = try await backend.exists("/a")
+    let mutation = Task { try await backend.remove(dir: "/", names: ["a"]) }
+    for await _ in entered { break }
+    mutation.cancel()
+    await #expect(throws: CancellationError.self) { try await mutation.value }
+    #expect(await inner.removes.isEmpty)
+    signal.finish()
 }

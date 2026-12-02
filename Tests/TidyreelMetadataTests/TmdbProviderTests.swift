@@ -852,6 +852,17 @@ struct TmdbProviderTests {
         #expect(cooldownSleeps[1] >= 4.0 && cooldownSleeps[1] <= 5.05)
     }
 
+    @Test("Alternative title admission limits UTF-8 payloads and honors expiry")
+    func titleCacheAdmission() {
+        var cache = AltTitleMemoryCache()
+        let now = Date()
+        cache.put(["One"], for: "small", expiresAt: now.addingTimeInterval(1))
+        #expect(cache.titles(for: "small", now: now) == ["One"])
+        #expect(cache.titles(for: "small", now: now.addingTimeInterval(1)) == nil)
+        cache.put([String(repeating: "映", count: 3000)], for: "large", expiresAt: .distantFuture)
+        #expect(cache.titles(for: "large", now: now) == nil)
+    }
+
     // MARK: - Transport, LRUCache, clearMemoryCache, Negative 404 & Cache Keys
 
     @Test("URLSessionHTTPTransport uses ephemeral uncached session by default")
@@ -1048,4 +1059,66 @@ struct TmdbProviderTests {
         }
         #expect(await unbacked.memoryCacheEntryCount == 256)
     }
+}
+
+@Test("Concurrent TMDB lookups share a single transport request")
+func concurrentMetadataLookups() async throws {
+    let (entered, started) = AsyncStream<Void>.makeStream()
+    let (release, gate) = AsyncStream<Void>.makeStream()
+    let transport = MockHTTPTransport { request in
+        started.yield()
+        for await _ in release { break }
+        return MockHTTPTransport.makeJSONResponse(for: request, jsonObject: ["id": 42])
+    }
+    let client = TmdbClient(apiKey: "k", transport: transport, minIntervalMs: 0)
+    try await withThrowingTaskGroup(of: [String: JSONValue].self) { group in
+        for _ in 0..<10 { group.addTask { try await client.get("/tv/42") } }
+        for await _ in entered { break }
+        gate.finish()
+        for try await response in group { #expect(response["id"] == .int(42)) }
+    }
+    #expect(await transport.requests().count == 1)
+    started.finish()
+}
+
+@Test("Final subscriber cancellation interrupts the TMDB retry sleeper")
+func cancelledMetadataRetry() async throws {
+    let (entered, start) = AsyncStream<Void>.makeStream()
+    let (ended, end) = AsyncStream<Void>.makeStream()
+    let transport = MockHTTPTransport { _ in throw URLError(.networkConnectionLost) }
+    let client = TmdbClient(apiKey: "k", transport: transport, minIntervalMs: 0, sleeper: { _ in
+        start.yield()
+        defer { end.yield() }
+        try await Task.sleep(for: .seconds(60))
+    })
+    let request = Task { try await client.get("/tv/42") }
+    for await _ in entered { break }
+    request.cancel()
+    await #expect(throws: CancellationError.self) { try await request.value }
+    for await _ in ended { break }
+    #expect(await transport.requests().count == 1)
+    start.finish()
+    end.finish()
+}
+
+@Test("A cancelled metadata subscriber leaves the shared request available to its peer")
+func independentMetadataCancellation() async throws {
+    let (entered, started) = AsyncStream<Void>.makeStream()
+    let (release, gate) = AsyncStream<Void>.makeStream()
+    let transport = MockHTTPTransport { request in
+        started.yield()
+        for await _ in release { break }
+        try Task.checkCancellation()
+        return MockHTTPTransport.makeJSONResponse(for: request, jsonObject: ["id": 42])
+    }
+    let client = TmdbClient(apiKey: "k", transport: transport, minIntervalMs: 0)
+    let survivor = Task { try await client.get("/tv/42") }
+    for await _ in entered { break }
+    let follower = Task { try await client.get("/tv/42") }
+    follower.cancel()
+    await #expect(throws: CancellationError.self) { try await follower.value }
+    gate.finish()
+    #expect(try await survivor.value["id"] == .int(42))
+    #expect(await transport.requests().count == 1)
+    started.finish()
 }

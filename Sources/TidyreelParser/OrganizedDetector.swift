@@ -388,6 +388,7 @@ private func sanitizePreviewName(_ name: String) -> String {
 
 private func renderPreviewTemplate(_ template: String, vars: [String: String]) -> String {
     let chars = Array(template)
+    let lastClosingBrace = chars.lastIndex(of: "}") ?? -1
     var i = 0
 
     func evalSpec(_ spec: String) -> String? {
@@ -428,7 +429,7 @@ private func renderPreviewTemplate(_ template: String, vars: [String: String]) -
             } else if c == "]" && inOptional {
                 flushLit()
                 return (out, missing)
-            } else if c == "{", let endIdx = chars[(i + 1)...].firstIndex(of: "}") {
+            } else if c == "{", i < lastClosingBrace, let endIdx = chars[(i + 1)...].firstIndex(of: "}") {
                 let spec = String(chars[(i + 1)..<endIdx])
                 i = endIdx + 1
                 if let val = evalSpec(spec) {

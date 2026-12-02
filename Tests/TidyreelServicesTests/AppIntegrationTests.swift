@@ -7,6 +7,35 @@ import TidyreelFakes
 
 @Suite("Integrated AppStore, SizeScanner & HealthScanner Tests")
 struct AppIntegrationTests {
+    @Test("Task cards retain at most 128 projections and refresh recency on use")
+    @MainActor
+    func taskCardBudget() throws {
+        let store = try AppStore.makeDemo()
+        let scan = ScanResult(connection: "c", roots: [], groups: [])
+        func update(_ n: Int) {
+            let id = TaskId("card-\(n)")
+            store.updateTaskCardMeta(id: id, review: TaskReview(id: id, scan: scan, decisions: [:], preview: RenamePlan(ops: [])))
+        }
+        for n in 0..<128 { update(n) }
+        update(0)
+        update(128)
+        #expect(store.taskCardMeta.count == 128)
+        #expect(store.taskCardMeta["card-1"] == nil)
+        #expect(store.taskCardMeta["card-0"] != nil)
+    }
+
+    @Test("Wide preview keeps 100 sorted paths and admits only the directory budget")
+    func widePreview() async {
+        let files = Dictionary(uniqueKeysWithValues: (0..<1000).map { ("/dir\($0)/movie.mkv", 0) })
+        let backend = MemoryStorageBackend(initialSizes: files)
+        let summary = await ScanPreviewService.preview(backend: backend, paths: ["/"], maxDirs: 3)
+        #expect(summary.dirs == 1000)
+        #expect(summary.topDirCount == 1000)
+        #expect(summary.topDirs == Array((0..<1000).map { "/dir\($0)" }.sorted().prefix(100)))
+        #expect(summary.videos == 2)
+        #expect(summary.truncated)
+    }
+
     @Test("Health deletion stops on WAL failure and leaves unattempted paths intact")
     @MainActor
     func journalHealthDeletion() async throws {
@@ -392,10 +421,12 @@ struct AppIntegrationTests {
 }
 
 private actor HealthWindowBackend: StorageBackend {
+    private(set) var listCount = 0
     private var fifthStarted = false
     private(set) var refilledBeforeSlowRequestEnded = false
 
     func list(_ dir: String, refresh: Bool) async throws -> [RemoteEntry] {
+        listCount += 1
         if dir == "/" {
             return (1...5).map { RemoteEntry(path: "/d\($0)", name: "d\($0)", isDir: true, size: 0) }
         }
@@ -428,4 +459,51 @@ func healthScanRefillsWindow() async throws {
     let scanner = HealthScannerActor(backend: backend, connectionId: "window", folderStatsStore: nil, probeMedia: false)
     _ = try await scanner.scan(rootDir: "/")
     #expect(await backend.refilledBeforeSlowRequestEnded)
+}
+
+@Test func previewCountsOverlappingSelectionsOnce() async {
+    let backend = MemoryStorageBackend(initialSizes: ["/library/clip.mkv": 17])
+    let preview = await ScanPreviewService.preview(
+        backend: backend, paths: ["/library", "/library/clip.mkv", "/library/clip.mkv"],
+        fileSizes: ["/library/clip.mkv": 17]
+    )
+    #expect(preview.videos == 1)
+    #expect(preview.bytes == 17)
+}
+
+@Test func cancelledPreviewSkipsDirectFiles() async {
+    let preview = await ScanPreviewService.preview(
+        backend: MemoryStorageBackend(), paths: ["/movie.mkv"], isCancelled: { true }
+    )
+    #expect(preview.videos == 0)
+}
+
+@Test func previewReservesDirectoryBudgetBeforeListing() async {
+    let backend = HealthWindowBackend()
+    let preview = await ScanPreviewService.preview(
+        backend: backend, paths: (0..<10).map { "/root\($0)" }, maxDirs: 2
+    )
+    #expect(await backend.listCount == 2)
+    #expect(preview.truncated)
+}
+
+@Test func healthCancellationBeforeDuplicateProbes() async {
+    actor CountingProbe: MediaProbe {
+        private(set) var calls = 0
+        func probe(backend: any StorageBackend, path: String, fileSize: Int64?) async -> MediaProbeInfo? {
+            calls += 1
+            return nil
+        }
+    }
+    let probe = CountingProbe()
+    let backend = MemoryStorageBackend(initialSizes: [
+        "/series/Show.S01E01.720p.mkv": 10, "/series/Show.S01E01.1080p.mkv": 20,
+    ])
+    let scanner = HealthScannerActor(backend: backend, connectionId: "c", mediaProbe: probe)
+    await #expect(throws: HealthScanCancelledError.self) {
+        _ = try await scanner.scan(rootDir: "/series") { progress in
+            if progress.phase == .probingDuplicates { await scanner.cancel() }
+        }
+    }
+    #expect(await probe.calls == 0)
 }

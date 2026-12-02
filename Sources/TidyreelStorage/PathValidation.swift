@@ -167,8 +167,7 @@ func parseRangeHeader(_ value: String?) -> (start: Int64, length: Int)? {
           end >= start else {
         return nil
     }
-    let count64 = end - start + 1
-    let length = count64 > Int64(Int.max) ? Int.max : Int(count64)
+    let length = Int(min(Int64.max - 1, end - start)) + 1
     return (start, length)
 }
 

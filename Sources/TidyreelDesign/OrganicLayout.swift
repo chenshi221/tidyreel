@@ -113,13 +113,14 @@ public enum OrganicGeometry {
 
         let w0 = totalArea / Double(n) * 0.1
         var weights = [Double](repeating: w0, count: n)
-        var cells = [[CGPoint]](repeating: [], count: n)
+        var cells: [[CGPoint]] = []
+        cells.reserveCapacity(n)
         var areas = [Double](repeating: 0, count: n)
         var converged = false
 
         for round in 0..<iterations {
             if Task.isCancelled { return [] }
-            cells = powerCells(frame: frame, sites: sites, weights: weights)
+            powerCells(frame: frame, sites: sites, weights: weights, result: &cells)
             var maxRelErr = 0.0
             for i in 0..<n {
                 let a = polygonArea(cells[i])
@@ -151,7 +152,7 @@ public enum OrganicGeometry {
         }
         if Task.isCancelled { return [] }
         if !converged {
-            cells = powerCells(frame: frame, sites: sites, weights: weights)
+            powerCells(frame: frame, sites: sites, weights: weights, result: &cells)
         }
         var out: [OrganicMapCell] = []
         out.reserveCapacity(n)
@@ -183,13 +184,14 @@ public enum OrganicGeometry {
     private static func powerCells(
         frame: [CGPoint],
         sites: [CGPoint],
-        weights: [Double]
-    ) -> [[CGPoint]] {
+        weights: [Double],
+        result: inout [[CGPoint]]
+    ) {
         let n = sites.count
-        var result: [[CGPoint]] = []
-        result.reserveCapacity(n)
+        result.removeAll(keepingCapacity: true)
         for i in 0..<n {
             var cell = frame
+            var scratch: [CGPoint] = []
             let pi = sites[i]
             let piLenSq = Double(pi.x * pi.x + pi.y * pi.y)
             for j in 0..<n where i != j && cell.count >= 3 {
@@ -199,15 +201,15 @@ public enum OrganicGeometry {
                 if nx * nx + ny * ny < 1e-12 { continue }
                 let pjLenSq = Double(pj.x * pj.x + pj.y * pj.y)
                 let c = (pjLenSq - piLenSq - weights[j] + weights[i]) * 0.5
-                cell = cutBelow(cell, nx: nx, ny: ny, t: c)
+                cutBelow(cell, nx: nx, ny: ny, t: c, into: &scratch)
+                swap(&cell, &scratch)
             }
             result.append(cell)
         }
-        return result
     }
 
-    private static func cutBelow(_ poly: [CGPoint], nx: Double, ny: Double, t: Double) -> [CGPoint] {
-        var below: [CGPoint] = []
+    private static func cutBelow(_ poly: [CGPoint], nx: Double, ny: Double, t: Double, into below: inout [CGPoint]) {
+        below.removeAll(keepingCapacity: true)
         below.reserveCapacity(poly.count + 2)
         let count = poly.count
         for i in 0..<count {
@@ -224,7 +226,6 @@ public enum OrganicGeometry {
                 ))
             }
         }
-        return below
     }
 
     private static func cutAbove(_ poly: [CGPoint], nx: Double, ny: Double, t: Double) -> [CGPoint] {

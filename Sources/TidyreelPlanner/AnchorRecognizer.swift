@@ -81,7 +81,8 @@ public final class AnchorRecognizer: Recognizer, Sendable {
         read: (@Sendable (String) async throws -> Data)? = nil,
         backend: (any StorageBackend)? = nil
     ) async throws -> ScanResult {
-        let rootDirs = roots.map(trimTrailingSlash)
+        let orderedRoots = roots.map(trimTrailingSlash)
+        let rootDirs = Set(orderedRoots)
         var nfosByLower: [String: NfoEntry] = [:]
         for e in files where !e.isDir && e.name.lowercased().hasSuffix(".nfo") {
             nfosByLower[e.path.lowercased()] = NfoEntry(path: e.path, size: e.size)
@@ -211,7 +212,7 @@ public final class AnchorRecognizer: Recognizer, Sendable {
         let currentHint = hint()
         inferDirectoryContext(&videos, hint: currentHint, rootDirs: rootDirs)
 
-        var drafts = promoteToRoots(draftGroups(videos, rootDirs: rootDirs), rootDirs: rootDirs)
+        var drafts = promoteToRoots(draftGroups(videos, rootDirs: rootDirs), rootDirs: orderedRoots)
         let draftIndex = FollowerDraftIndex(drafts: drafts)
 
         for f in followers {
@@ -351,7 +352,7 @@ public final class AnchorRecognizer: Recognizer, Sendable {
     private func inferDirectoryContext(
         _ videos: inout [RecognizerEntry],
         hint: MediaHint,
-        rootDirs: [String]
+        rootDirs: Set<String>
     ) {
         if hint == .movie { return }
 
@@ -513,7 +514,7 @@ public final class AnchorRecognizer: Recognizer, Sendable {
 
     // MARK: - Grouping & Root Promotion
 
-    private func draftGroups(_ videos: [RecognizerEntry], rootDirs: [String]) -> [DraftGroup] {
+    private func draftGroups(_ videos: [RecognizerEntry], rootDirs: Set<String>) -> [DraftGroup] {
         var drafts: [DraftGroup] = []
         var bucketOrder: [String] = []
         var buckets: [String: [RecognizerEntry]] = [:]
@@ -533,11 +534,11 @@ public final class AnchorRecognizer: Recognizer, Sendable {
                 nextId += 1
                 continue
             }
-            let titleDirs = v.chain.filter { !regexMatches(RecognizerRegex.structural, baseOf($0)) }
-            let dir = titleDirs.first ?? v.chain[0]
+            let titleDir = v.chain.first { !regexMatches(RecognizerRegex.structural, baseOf($0)) }
+            let dir = titleDir ?? v.chain[0]
             if buckets[dir] == nil { bucketOrder.append(dir) }
             buckets[dir, default: []].append(v)
-            titled[dir] = !titleDirs.isEmpty
+            titled[dir] = titleDir != nil
         }
 
         for dir in bucketOrder {
@@ -605,20 +606,28 @@ public final class AnchorRecognizer: Recognizer, Sendable {
 
     private func promoteToRoots(_ drafts: [DraftGroup], rootDirs: [String]) -> [DraftGroup] {
         var out = drafts
-        for root in rootDirs {
-            let rootName = baseOf(root)
-            let hasParentSlash = root.lastIndex(of: "/").map { $0 > root.startIndex } ?? false
-            if !hasParentSlash
-                || regexMatches(RecognizerRegex.structural, rootName)
-                || isGenericContainerDir(rootName) {
-                continue
+        let eligible = rootDirs.filter { root in
+            guard let slash = root.lastIndex(of: "/"), slash > root.startIndex else { return false }
+            let name = baseOf(root)
+            return !regexMatches(RecognizerRegex.structural, name) && !isGenericContainerDir(name)
+        }
+        guard !eligible.isEmpty else { return drafts }
+        let roots = Set(eligible)
+        var uniqueDraft: [String: Int] = [:]
+        var multiple: Set<String> = []
+        for (idx, draft) in drafts.enumerated() {
+            var dir = draft.dir
+            while true {
+                if roots.contains(dir) {
+                    if uniqueDraft[dir] != nil { multiple.insert(dir) }
+                    else { uniqueDraft[dir] = idx }
+                }
+                if dir == "/" { break }
+                dir = dirOf(dir)
             }
-            let insideIndices = out.indices.filter { idx in
-                let d = out[idx]
-                return d.dir == root || d.dir.hasPrefix("\(root)/")
-            }
-            guard insideIndices.count == 1 else { continue }
-            let idx = insideIndices[0]
+        }
+        for root in eligible {
+            guard !multiple.contains(root), let idx = uniqueDraft[root] else { continue }
             let d = out[idx]
             guard d.dir != root, dirOf(d.dir) == root else { continue }
             if d.videos.contains(where: { $0.file.isDiscDir }) { continue }
@@ -1427,17 +1436,17 @@ private func trimTrailingSlash(_ p: String) -> String {
     return s
 }
 
-private func isWithinRoots(_ dir: String, rootDirs: [String]) -> Bool {
+private func isWithinRoots(_ dir: String, rootDirs: Set<String>) -> Bool {
     if dir == "/" { return false }
-    for r in rootDirs {
-        if r == "/" || dir == r || dir.hasPrefix("\(r)/") {
-            return true
-        }
+    var ancestor = dir
+    while true {
+        if rootDirs.contains(ancestor) { return true }
+        if ancestor == "/" { return false }
+        ancestor = dirOf(ancestor)
     }
-    return false
 }
 
-private func parentDirsInRoots(_ dir: String, rootDirs: [String]) -> [String] {
+private func parentDirsInRoots(_ dir: String, rootDirs: Set<String>) -> [String] {
     let parent = dirOf(dir)
     if parent == "/" || parent == dir { return [] }
     if !isWithinRoots(parent, rootDirs: rootDirs) { return [] }
@@ -1446,24 +1455,17 @@ private func parentDirsInRoots(_ dir: String, rootDirs: [String]) -> [String] {
         .map(baseOf)
 }
 
-private func directoryChain(_ path: String, roots: [String]) -> [String] {
+private func directoryChain(_ path: String, roots: Set<String>) -> [String] {
     directoryChainForDir(dirOf(path), roots: roots)
 }
 
-private func directoryChainForDir(_ dir: String, roots: [String]) -> [String] {
-    var bestRoot: String?
-    for r in roots {
-        let matches = (dir == r) || dir.hasPrefix(r == "/" ? "/" : "\(r)/")
-        if matches && (bestRoot == nil || r.count > bestRoot!.count) {
-            bestRoot = r
-        }
-    }
-    var chain: [String] = []
+private func directoryChainForDir(_ dir: String, roots: Set<String>) -> [String] {
+    var chain = [dir]
     var cur = dir
-    while true {
-        chain.append(cur)
-        if bestRoot == nil || cur == bestRoot || cur == "/" { break }
+    while !roots.contains(cur) {
+        if cur == "/" { return [dir] }
         cur = dirOf(cur)
+        chain.append(cur)
     }
     return chain
 }

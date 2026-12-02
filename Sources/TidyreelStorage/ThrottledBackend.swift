@@ -2,6 +2,8 @@ import Foundation
 import TidyreelModels
 
 public actor ThrottledBackend: RangeReadableBackend {
+    public nonisolated var managesReadRetries: Bool { true }
+
     public nonisolated let inner: any StorageBackend
     private let minIntervalMs: @Sendable () -> Int
     private let backoffMs: [Int]
@@ -19,7 +21,7 @@ public actor ThrottledBackend: RangeReadableBackend {
         self.backoffMs = [1000, 2000, 4000]
         self.sleepMs = { ms in
             if ms > 0 {
-                try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+                try await Task.sleep(for: .milliseconds(ms))
             }
         }
         self.nowMs = {
@@ -42,33 +44,33 @@ public actor ThrottledBackend: RangeReadableBackend {
     }
 
     private func waitForSlot() async throws {
-        let rawInterval = minIntervalMs()
-        let current = nowMs()
-        let interval = rawInterval > 0 ? Int64(rawInterval) : 0
-
-        var scheduled = current
-        if interval > 0, let last = lastSlotMs {
-            scheduled = max(scheduled, last + interval)
-        }
-        if cooldownUntilMs > scheduled {
-            scheduled = cooldownUntilMs
-        }
-        if interval > 0 {
-            lastSlotMs = scheduled
-        }
-        let wait = scheduled - current
-        if wait > 0 {
-            try await sleepMs(Int(wait))
+        // Commit a slot only on admission. Cancelled sleepers reserve no future capacity.
+        var observed = nowMs()
+        while true {
+            try Task.checkCancellation()
+            let interval = Int64(max(0, minIntervalMs()))
+            var scheduled = cooldownUntilMs
+            if interval > 0, let last = lastSlotMs {
+                scheduled = max(scheduled, last + min(interval, Int64.max - last))
+            }
+            if scheduled <= observed {
+                if interval > 0 { lastSlotMs = observed }
+                return
+            }
+            try await sleepMs(Int(scheduled - observed))
+            observed = max(nowMs(), scheduled)
         }
     }
 
     private func throttledCall<T: Sendable>(
-        allowRetry: Bool = true,
+        allowRetry: Bool = false,
         _ operation: () async throws -> T
     ) async throws -> T {
         var attempt = 0
         while true {
+            try Task.checkCancellation()
             try await waitForSlot()
+            try Task.checkCancellation()
             do {
                 return try await operation()
             } catch let err as StorageError {
@@ -121,10 +123,11 @@ public actor ThrottledBackend: RangeReadableBackend {
     }
 
     public func list(_ dir: String, refresh: Bool = false) async throws -> [RemoteEntry] {
+        try Task.checkCancellation()
         if !refresh, let cached = inner as? CachedBackend, await cached.isCached(dir) {
             return try await cached.list(dir, refresh: false)
         }
-        return try await throttledCall {
+        return try await throttledCall(allowRetry: !inner.managesReadRetries) {
             try await inner.list(dir, refresh: refresh)
         }
     }
@@ -193,13 +196,13 @@ public actor ThrottledBackend: RangeReadableBackend {
     }
 
     public func exists(_ path: String) async throws -> Bool {
-        try await throttledCall {
+        try await throttledCall(allowRetry: !inner.managesReadRetries) {
             try await inner.exists(path)
         }
     }
 
     public func read(_ path: String) async throws -> Data {
-        try await throttledCall {
+        try await throttledCall(allowRetry: !inner.managesReadRetries) {
             try await inner.read(path)
         }
     }
@@ -209,7 +212,7 @@ public actor ThrottledBackend: RangeReadableBackend {
               let rangeInner = inner as? any RangeReadableBackend else {
             throw StorageError(.other, "不支持分段读取")
         }
-        return try await throttledCall {
+        return try await throttledCall(allowRetry: !inner.managesReadRetries) {
             try await rangeInner.readRange(path: path, start: start, length: length)
         }
     }
@@ -221,7 +224,7 @@ public actor ThrottledBackend: RangeReadableBackend {
     }
 
     public func ping() async throws {
-        try await throttledCall {
+        try await throttledCall(allowRetry: !inner.managesReadRetries) {
             try await inner.ping()
         }
     }

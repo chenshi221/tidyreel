@@ -54,3 +54,28 @@ func boundedArtworkResponses() async throws {
         try await ArtworkDownload.fetch(base.appendingPathComponent("large"), session: session)
     }
 }
+
+@Test("Artwork reads honor retry limits, server delays and terminal responses")
+func artworkRetryPolicy() async throws {
+    actor Attempts {
+        var calls = 0
+        var delays: [Double] = []
+        func record(_ delay: Double) { delays.append(delay) }
+        func response(_ status: Int, delay: String) -> (Data, HTTPURLResponse) {
+            calls += 1
+            return (Data(), HTTPURLResponse(url: URL(string: "https://example.invalid/art")!,
+                                            statusCode: status, httpVersion: nil,
+                                            headerFields: ["Retry-After": delay])!)
+        }
+    }
+    for (status, header, delays) in [(429, "3", [3.0, 3.0]), (503, "2", [2.0, 2.0]),
+                                    (503, "90", []), (404, "2", []), (401, "2", [])] {
+        let state = Attempts()
+        let (_, final) = try await HTTPReadRetry.perform(sleep: { await state.record($0) }) {
+            await state.response(status, delay: header)
+        }
+        #expect(final.statusCode == status)
+        #expect(await state.calls == delays.count + 1)
+        #expect(await state.delays == delays)
+    }
+}
